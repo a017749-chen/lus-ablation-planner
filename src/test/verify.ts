@@ -12,7 +12,11 @@ import {
 } from '../config/presets';
 import { AlignmentEngine } from '../math/alignmentEngine';
 import { CollisionDetector } from '../math/collision';
-import { estimateEllipsoidTargetOverlap } from '../math/coverage';
+import {
+  estimateCompositeTargetOverlap,
+  estimateEllipsoidTargetOverlap,
+  evaluateAblationSafety
+} from '../math/coverage';
 import { FulcrumKinematics } from '../math/kinematics';
 import {
   ANTERIOR_VIEW,
@@ -22,10 +26,14 @@ import {
 } from '../math/patientCoordinates';
 import { WedgeOptimizer } from '../math/wedgeOptimizer';
 import {
+  evaluateArrayAcousticCoupling,
   getSphereSlabIntersection,
+  intersectEllipsoidWithPlane,
+  intersectVesselsWithPlane,
   isPointInUltrasoundSector,
   ULTRASOUND_SECTOR
 } from '../math/ultrasoundGeometry';
+import { isInsideLiver, liverNormal } from '../math/anatomyShapes';
 import { AnatomyBuilder } from '../scene/AnatomyBuilder';
 import { InstrumentBuilder } from '../scene/Instruments';
 import { containsSphereWithinIllustrativeLobe } from '../scene/LiverLobeBuilder';
@@ -715,7 +723,87 @@ function runTests() {
     'A tip within the tumor sphere must be treated as engaged.'
   );
 
-  // 15. Couinaud Segments (I~VIII) & Anatomical Landmarks (Gallbladder & Falciform Ligament)
+  // 15. Acoustic coupling, B-mode vessel/ellipsoid slicing, and pull-back/safety evaluation.
+  const coupledPose = evaluateArrayAcousticCoupling(
+    new THREE.Vector3(-35, 10, 32),
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 0, -1),
+    50,
+    (p) => isInsideLiver(p, 0),
+    (p) => liverNormal(p),
+    3.5,
+    42
+  );
+  assert(coupledPose.coupledFraction > 0.5, 'Anterior liver array pose must achieve partial/full coupling');
+
+  const overhangPose = evaluateArrayAcousticCoupling(
+    new THREE.Vector3(-152, 25, 0),
+    new THREE.Vector3(-1, 0, 0),
+    new THREE.Vector3(0, 0, -1),
+    50,
+    (p) => isInsideLiver(p, 0),
+    (p) => liverNormal(p)
+  );
+  assert(overhangPose.isOverhang && !overhangPose.hasCoupling, 'Array beyond lateral liver tip must flag overhang');
+
+  const vesselCuts = intersectVesselsWithPlane(
+    new THREE.Vector3(-10, -10, 20),
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 0, -1),
+    new THREE.Vector3(0, 1, 0),
+    1.5,
+    { kind: 'linear', halfWidthMm: 45, nearDepthMm: 0, farDepthMm: 85 },
+    CollisionDetector.getVascularTree()
+  );
+  assert(vesselCuts.length >= 2, 'Transverse anterior ultrasound plane must intersect Portal Vein and IVC segments');
+
+  const distalZone = {
+    center: new THREE.Vector3(-32, -22, -8),
+    axisX: new THREE.Vector3(1, 0, 0),
+    axisY: new THREE.Vector3(0, 0, -1),
+    axisZ: new THREE.Vector3(0, 1, 0),
+    radiusX: 12,
+    radiusY: 14,
+    radiusZ: 12
+  };
+  const proximalPullbackZone = { ...distalZone, center: new THREE.Vector3(-32, -22, 6) };
+  const singleCov = estimateCompositeTargetOverlap(new THREE.Vector3(-32, -22, 0), 14, [distalZone]);
+  const pullbackCov = estimateCompositeTargetOverlap(
+    new THREE.Vector3(-32, -22, 0),
+    14,
+    [distalZone, proximalPullbackZone]
+  );
+  assert(pullbackCov.coveragePercent > singleCov.coveragePercent, 'Pull-back dual zone must increase composite target coverage');
+
+  const gasCut = intersectEllipsoidWithPlane(
+    distalZone,
+    new THREE.Vector3(-32, -22, 10),
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 0, -1),
+    new THREE.Vector3(0, 1, 0),
+    1.5
+  );
+  assert(gasCut.visible && gasCut.semiMajorMm > 10, 'Ablation ellipsoid must project visible microbubble ellipse into US slice');
+
+  const subcapsularSafety = evaluateAblationSafety(
+    [{ ...distalZone, center: new THREE.Vector3(-32, -22, 26), radiusX: 16, radiusY: 16, radiusZ: 16 }],
+    new THREE.Vector3(-32, -22, 24),
+    12
+  );
+  assert(subcapsularSafety.protrudesCapsule, 'Shallow subcapsular ablation zone must report capsular overhang');
+
+  // 16. Custom 5mm trocar kinematics support
+  instruments.setCustomNeedleTrocar(new THREE.Vector3(25, -40, 75), new THREE.Vector3(-0.3, 0.3, -0.9).normalize());
+  instruments.updateNeedle('trocar', 'custom-trocar', new THREE.Vector3(), 70, 5, -5);
+  assertVectorNear(
+    instruments.getNeedleSegment().entry,
+    new THREE.Vector3(25, -40, 75),
+    1e-6,
+    'Custom needle trocar fulcrum must drive needle entry origin'
+  );
+  instruments.setCustomNeedleTrocar(null);
+
+  // 17. Couinaud Segments (I~VIII) & Anatomical Landmarks (Gallbladder & Falciform Ligament)
   assert(anatomy.couinaud instanceof Object, 'Couinaud anatomical elements must be initialized.');
   assert(anatomy.couinaud.gallbladder instanceof THREE.Group, 'Gallbladder assembly must exist.');
   assert(anatomy.couinaud.falciformLigament instanceof THREE.Group, 'Falciform ligament assembly must exist.');
@@ -753,6 +841,7 @@ function runTests() {
   console.log('PASS: laparoscopic camera orientation (Left Liver on screen-right, Right Liver on screen-left)');
   console.log('PASS: anterior skin geometry, surface-projected incision markers, and dual-mode opacity control');
   console.log('PASS: trajectory-to-tumor intersection and 3D target engagement checks');
+  console.log('PASS: LUS coupling, B-mode vessel/ablation cross-sections, pull-back safety, and custom 5mm trocar');
   console.log('PASS: Couinaud 8 segments, fissure lines, gallbladder and falciform ligament anatomical landmarks');
 }
 

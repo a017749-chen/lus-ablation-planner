@@ -5,6 +5,7 @@ import {
   isProbePort,
   LESION_PRESETS,
   LesionPreset,
+  NeedleEntryPortId,
   PortSelectionState,
   selectNeedleEntry,
   selectProbePort,
@@ -19,14 +20,20 @@ import { FulcrumKinematics } from './math/kinematics';
 import { getAnteriorSkinSurfaceNormal, getAnteriorSkinSurfacePoint } from './math/skinSurface';
 import { CollisionDetector, CollisionCheckResult } from './math/collision';
 import { WedgeOptimizer } from './math/wedgeOptimizer';
-import { estimateEllipsoidTargetOverlap } from './math/coverage';
-import { isPointInUltrasoundSector } from './math/ultrasoundGeometry';
+import { evaluateAblationSafety } from './math/coverage';
+import {
+  ArrayCouplingMetrics,
+  evaluateArrayAcousticCoupling,
+  isPointInUltrasoundSector
+} from './math/ultrasoundGeometry';
+import { getPatientAnatomyContext, onPatientAnatomyContextChange } from './math/anatomyContext';
 import { LUS_PROBE } from './config/probe';
 import { forwardProbe, guideLine, guideVisibleDepth, inverseProbe, ProbeControls } from './math/sideViewProbe';
 import {
   buildSkinMap,
   evaluateFreehandPlan,
   evaluateProbePort,
+  evaluateTrocarNeedlePort,
   FREEHAND_LIMITS,
   FreehandMargins,
   REASON_TEXT,
@@ -34,9 +41,11 @@ import {
   RefinedFreehandEntry,
   refineFreehandEntry,
   solveFreehandNeedle,
-  solveGuidedNeedle
+  solveGuidedNeedle,
+  solveLaparoscopicTrocarPorts,
+  TrocarNeedleCandidate
 } from './math/portPlanner';
-import { evaluateArrayAcousticCoupling, raySkinIntersection } from './math/anatomyShapes';
+import { isInsideLiver, liverNormal, raySkinIntersection } from './math/anatomyShapes';
 
 class SurgicalPlannerApp {
   private scene: THREE.Scene;
@@ -77,12 +86,16 @@ class SurgicalPlannerApp {
 
   // Skin port planning
   private customProbePort: { pivot: THREE.Vector3; direction: THREE.Vector3 } | null = null;
-  private plannerClickMode: 'off' | 'probe' | 'needle' = 'off';
-  private plannerNeedleMode: 'guided' | 'freehand' = 'guided';
+  private customNeedleTrocar: { pivot: THREE.Vector3; direction: THREE.Vector3 } | null = null;
+  private plannerClickMode: 'off' | 'probe' | 'needle' | 'trocar-needle' = 'off';
+  private plannerNeedleMode: 'guided' | 'freehand' | 'lap-trocar' = 'guided';
   private skinMapVisible = false;
   private skinMapGroup = new THREE.Group();
   private freehandEntriesGroup = new THREE.Group();
   private freehandEntries: RefinedFreehandEntry[] = [];
+  private lapTrocarEntriesGroup = new THREE.Group();
+  private lapTrocarPresetResults: TrocarNeedleCandidate[] = [];
+  private lapTrocarCustomResults: TrocarNeedleCandidate[] = [];
 
   // Needle Kinematics
   private needleDepth: number = 85;
@@ -97,13 +110,17 @@ class SurgicalPlannerApp {
   private tumorDiameter: number = 20;
   private safetyMargin: number = 5.0;
 
-  // Thermal Ablation
+  // Ultrasound & Thermal Ablation
+  private isColorDopplerActive: boolean = false;
   private isAblationSimActive: boolean = false;
   private ablationDiameter: number = 35.0;
+  private isPullbackActive: boolean = false;
+  private pullbackOffsetMm: number = 12.0;
 
   // Latest math results
   private latestAlignment!: AlignmentResult;
   private latestCollision!: CollisionCheckResult;
+  private latestCoupling?: ArrayCouplingMetrics;
 
   constructor() {
     this.scene = new THREE.Scene();
@@ -147,6 +164,30 @@ class SurgicalPlannerApp {
     // Build trocars, LUS probe, US plane, ablation needle
     this.instruments = InstrumentBuilder.build();
     this.scene.add(this.instruments.group);
+
+    // Sync main 3D scene and laparoscopic camera whenever Patient Mode loads or resets
+    onPatientAnatomyContextChange((context) => {
+      this.anatomy.syncPatientAnatomy(context);
+      this.instruments.syncTrocarPositions();
+      this.customProbePort = null;
+      this.customNeedleTrocar = null;
+      this.instruments.setCustomNeedleTrocar(null);
+      this.clearFreehandEntries();
+      this.clearLapTrocarEntries();
+      const liverToggle = document.getElementById('layer-liver') as HTMLInputElement | null;
+      if (liverToggle) {
+        if (context) {
+          this.anatomy.patientAnatomyGroup.visible = liverToggle.checked;
+        } else {
+          this.anatomy.liverGroup.visible = liverToggle.checked;
+        }
+      }
+      this.poseProbeByPlanner(true);
+      this.syncSlidersToState();
+      this.syncTrocarSelectionUI();
+      this.refreshSkinMap();
+      this.updateKinematicsAndMath();
+    });
   }
 
   private initViewports() {
@@ -212,7 +253,10 @@ class SurgicalPlannerApp {
     this.percutaneousNormal.set(0, 0, -1);
 
     this.customProbePort = null;
+    this.customNeedleTrocar = null;
+    this.instruments.setCustomNeedleTrocar(null);
     this.clearFreehandEntries();
+    this.clearLapTrocarEntries();
     this.poseProbeByPlanner(true);
 
     // Sync input sliders
@@ -237,10 +281,12 @@ class SurgicalPlannerApp {
 
     const portSummary = document.getElementById('port-selection-summary');
     if (portSummary) {
-      const probeName = TROCAR_PRESETS[this.activeTrocarId]?.name ?? this.activeTrocarId;
+      const probeName = this.customProbePort ? '皮膚自訂探頭孔' : (TROCAR_PRESETS[this.activeTrocarId]?.name ?? this.activeTrocarId);
       const needleName = this.needleMode === 'percutaneous'
         ? '經皮固定示意入口'
-        : TROCAR_PRESETS[this.needleTrocarId]?.name ?? this.needleTrocarId;
+        : this.needleTrocarId === 'custom-trocar'
+          ? '規劃之輔助套管 (Custom 5mm Trocar)'
+          : TROCAR_PRESETS[this.needleTrocarId]?.name ?? this.needleTrocarId;
       portSummary.textContent = `超音波探頭：${probeName}｜穿刺入口：${needleName}`;
     }
 
@@ -439,10 +485,14 @@ class SurgicalPlannerApp {
   public getTargetNeedleDepth(): number | null {
     const trocar = TROCAR_PRESETS[this.needleTrocarId];
     const pivot = this.needleMode === 'trocar'
-      ? (trocar?.pivotPosition || new THREE.Vector3(0, -90, 85))
+      ? (this.needleTrocarId === 'custom-trocar' && this.customNeedleTrocar
+        ? this.customNeedleTrocar.pivot
+        : (trocar?.pivotPosition || new THREE.Vector3(0, -90, 85)))
       : this.percutaneousPivot;
     const baseNormal = this.needleMode === 'trocar'
-      ? (trocar?.defaultDirection || new THREE.Vector3(0, 0, -1))
+      ? (this.needleTrocarId === 'custom-trocar' && this.customNeedleTrocar
+        ? this.customNeedleTrocar.direction
+        : (trocar?.defaultDirection || new THREE.Vector3(0, 0, -1)))
       : this.percutaneousNormal;
     const direction = FulcrumKinematics.computeForward(
       pivot,
@@ -724,6 +774,161 @@ class SurgicalPlannerApp {
     this.freehandEntries = [];
   }
 
+  private clearLapTrocarEntries() {
+    this.lapTrocarEntriesGroup.clear();
+    this.lapTrocarPresetResults = [];
+    this.lapTrocarCustomResults = [];
+  }
+
+  private drawLapTrocarEntries(custom: TrocarNeedleCandidate[], chosen?: TrocarNeedleCandidate) {
+    this.lapTrocarEntriesGroup.clear();
+    if (!custom.length && !chosen) return;
+    const positions: number[] = [];
+    for (const c of custom) {
+      const n = getAnteriorSkinSurfaceNormal(c.pivot.x, c.pivot.y) ?? new THREE.Vector3(0, 0, 1);
+      const p = c.pivot.clone().addScaledVector(n, 3.2);
+      positions.push(p.x, p.y, p.z);
+    }
+    if (positions.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      const dots = new THREE.Points(geometry, new THREE.PointsMaterial({ size: 7.5, color: 0xa855f7, sizeAttenuation: true }));
+      dots.name = 'LapTrocarCandidates';
+      this.lapTrocarEntriesGroup.add(dots);
+    }
+    if (chosen) {
+      const n = getAnteriorSkinSurfaceNormal(chosen.pivot.x, chosen.pivot.y) ?? new THREE.Vector3(0, 0, 1);
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(6.5, 1.3, 8, 24),
+        new THREE.MeshBasicMaterial({ color: 0x38bdf8 })
+      );
+      ring.position.copy(chosen.pivot).addScaledVector(n, 3.4);
+      ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      ring.name = 'LapTrocarChosenEntry';
+      this.lapTrocarEntriesGroup.add(ring);
+    }
+  }
+
+  private nearestLapTrocarCandidate(skin: THREE.Vector3, radiusMm = 9): TrocarNeedleCandidate | undefined {
+    let best: TrocarNeedleCandidate | undefined;
+    for (const c of this.lapTrocarCustomResults) {
+      const d = c.pivot.distanceTo(skin);
+      if (d <= radiusMm && (!best || d < best.pivot.distanceTo(skin))) best = c;
+    }
+    return best;
+  }
+
+  private selectLapTrocarCandidate(c: TrocarNeedleCandidate) {
+    if (!c.feasible || !c.entry) return;
+    const port = this.probePort();
+    this.setProbeControls(inverseProbe(c.entry.probe.pose, port.direction));
+
+    const target = this.activePreset.tumorPosition;
+    if (c.isPreset && (c.portId === 'subxiphoid' || c.portId === 'subcostal' || c.portId === 'itt')) {
+      this.customNeedleTrocar = null;
+      this.instruments.setCustomNeedleTrocar(null);
+      this.portSelection = selectNeedleEntry(this.portSelection, c.portId);
+      const def = TROCAR_PRESETS[c.portId];
+      const aim = FulcrumKinematics.solveAimTarget(def.pivotPosition, def.defaultDirection, target);
+      this.needlePitch = aim.pitch;
+      this.needleYaw = aim.yaw;
+      this.needleDepth = aim.insertionDepth;
+    } else {
+      const inward = getAnteriorSkinSurfaceNormal(c.pivot.x, c.pivot.y)?.negate() ?? new THREE.Vector3(0, 0, -1);
+      this.customNeedleTrocar = { pivot: c.pivot.clone(), direction: inward };
+      this.instruments.setCustomNeedleTrocar(c.pivot, inward);
+      this.portSelection = selectNeedleEntry(this.portSelection, 'custom-trocar');
+      const aim = FulcrumKinematics.solveAimTarget(c.pivot, inward, target);
+      this.needlePitch = aim.pitch;
+      this.needleYaw = aim.yaw;
+      this.needleDepth = aim.insertionDepth;
+    }
+
+    this.drawLapTrocarEntries(this.lapTrocarCustomResults, c);
+    this.syncTrocarSelectionUI();
+    this.syncSlidersToState();
+    this.updateKinematicsAndMath();
+
+    const sepMargin = c.margins ? c.margins.portSeparation : { value: c.portSeparationMm, limit: 40, margin: c.portSeparationMm - 40 };
+    this.plannerReport(
+      `<b class="text-cyan-300">✔ 已套用腹腔鏡套管平面內進針</b>（${c.portName}）<br>` +
+      `雙通道間距：${sepMargin.value.toFixed(1)} mm（門檻 ≥ 40 mm，餘裕 +${sepMargin.margin.toFixed(1)} mm）；` +
+      `套管傾角：${c.tiltDeg.toFixed(0)}°<br>` +
+      this.freehandDetails(c.entry) +
+      this.reasonList([], c.warnings) +
+      `<div class="mt-1"><button type="button" data-trocar-back class="underline text-sky-300">回到套管候選清單</button></div>`
+    );
+  }
+
+  private showLapTrocarCandidates() {
+    const presetHtml = this.lapTrocarPresetResults.map((c, idx) => {
+      if (c.feasible && c.entry) {
+        return `<tr data-trocar-preset-index="${idx}" class="cursor-pointer hover:bg-slate-800 text-emerald-300">` +
+          `<td class="pr-2 font-bold">✔ ${c.portName.split(' ')[0]}</td>` +
+          `<td class="pr-2">間距 ${c.portSeparationMm.toFixed(0)} mm</td>` +
+          `<td>針長 ${c.entry.needle.lengthMm.toFixed(0)} mm</td></tr>`;
+      }
+      const rTxt = REASON_TEXT[c.reasons[0]] ?? c.reasons[0] ?? '不可行';
+      return `<tr class="text-slate-400"><td class="pr-2">✘ ${c.portName.split(' ')[0]}</td><td colspan="2">${rTxt}</td></tr>`;
+    }).join('');
+
+    const customShown = [
+      ...this.lapTrocarCustomResults.filter(c => c.entry?.robust && !c.warnings.length).slice(0, 6),
+      ...this.lapTrocarCustomResults.filter(c => !c.entry?.robust || c.warnings.length).slice(0, 4)
+    ];
+    const customHtml = customShown.map(c => {
+      const idx = this.lapTrocarCustomResults.indexOf(c);
+      const len = c.entry?.needle.lengthMm.toFixed(0) ?? '-';
+      return `<tr data-trocar-custom-index="${idx}" class="cursor-pointer hover:bg-slate-800 text-purple-200">` +
+        `<td class="pr-1">(${c.pivot.x.toFixed(0)}, ${c.pivot.y.toFixed(0)})</td>` +
+        `<td class="pr-1">${c.portSeparationMm.toFixed(0)} mm</td>` +
+        `<td class="pr-1">${len} mm</td>` +
+        `<td>${c.warnings.length ? '⚠' : '✔'}</td></tr>`;
+    }).join('');
+
+    this.plannerReport(
+      `<b class="text-cyan-300">腹腔鏡套管進針規劃（配合目前探頭孔）</b><br>` +
+      `<div class="text-[9px] text-slate-400 mt-0.5">1. 標準套管評估（點可行列即可套用）：</div>` +
+      `<table class="mt-0.5 text-[9px] w-full">${presetHtml}</table>` +
+      `<div class="text-[9px] text-slate-400 mt-1.5">2. 新增 5mm 輔助套管可行點（紫色點，已排除與探頭／鏡頭互撞 &lt;40mm）：</div>` +
+      (customHtml
+        ? `<table class="mt-0.5 text-[9px]"><tr class="text-slate-500"><td>座標</td><td>雙港距</td><td>針長</td><td></td></tr>${customHtml}</table>`
+        : `<div class="text-amber-300 text-[9px]">前腹壁格點沒有滿足雙港安全距離的新增 5mm 套管位置。</div>`)
+    );
+  }
+
+  private applyLapTrocarPlan() {
+    this.plannerReport('計算中：評估標準工作套管與前腹壁 5mm 輔助套管位置…');
+    const port = this.probePort();
+    const target = this.activePreset.tumorPosition;
+    const presetList = (['subxiphoid', 'subcostal', 'itt'] as const).map(id => ({
+      id,
+      name: TROCAR_PRESETS[id].name,
+      pivot: TROCAR_PRESETS[id].pivotPosition
+    }));
+    window.setTimeout(() => {
+      const plan = solveLaparoscopicTrocarPorts(
+        port.pivot,
+        target,
+        presetList,
+        TROCAR_PRESETS.umbilical.pivotPosition
+      );
+      this.clearFreehandEntries();
+      this.lapTrocarPresetResults = plan.presetResults;
+      this.lapTrocarCustomResults = plan.customEntries;
+      this.drawLapTrocarEntries(plan.customEntries);
+      if (!plan.feasible) {
+        this.plannerReport(
+          `<b class="text-rose-300">目前探頭孔找不到可共面進針的腹腔鏡套管位置</b>` +
+          `（檢查 ${plan.checkedCount} 個腹壁點）` +
+          this.reasonList(plan.reasons)
+        );
+        return;
+      }
+      this.showLapTrocarCandidates();
+    }, 30);
+  }
+
   /** A planned entry within `radiusMm` of a clicked skin point, if any. */
   private nearestFreehandEntry(skin: THREE.Vector3, radiusMm = 7): RefinedFreehandEntry | undefined {
     let best: RefinedFreehandEntry | undefined;
@@ -814,6 +1019,36 @@ class SurgicalPlannerApp {
           `距血管 ${result.needle.vesselClearanceMm.toFixed(1)} mm` +
           this.reasonList(result.reasons, result.needle.warnings));
       }
+    } else if (this.plannerClickMode === 'trocar-needle') {
+      const planned = this.nearestLapTrocarCandidate(skin);
+      if (planned && planned.feasible) {
+        this.selectLapTrocarCandidate(planned);
+        return;
+      }
+      const evaluated = evaluateTrocarNeedlePort(
+        this.probePort().pivot,
+        skin,
+        target,
+        { isPreset: false, cameraPivot: TROCAR_PRESETS.umbilical.pivotPosition }
+      );
+      if (evaluated.feasible && evaluated.entry) {
+        this.selectLapTrocarCandidate(evaluated);
+        return;
+      }
+      const inward = normal.clone().negate();
+      this.customNeedleTrocar = { pivot: skin.clone(), direction: inward };
+      this.instruments.setCustomNeedleTrocar(skin, inward);
+      this.portSelection = selectNeedleEntry(this.portSelection, 'custom-trocar');
+      const aim = FulcrumKinematics.solveAimTarget(skin, inward, target);
+      this.needlePitch = aim.pitch;
+      this.needleYaw = aim.yaw;
+      this.needleDepth = aim.insertionDepth;
+      this.syncTrocarSelectionUI();
+      this.plannerReport(
+        `<b class="text-rose-300">此 5mm 輔助套管位置不可行</b><br>` +
+        `位置 ${this.fmt(skin)}，距探頭孔 ${evaluated.portSeparationMm.toFixed(0)} mm，傾角 ${evaluated.tiltDeg.toFixed(0)}°` +
+        this.reasonList(evaluated.reasons, evaluated.warnings)
+      );
     }
     this.syncSlidersToState();
     this.updateKinematicsAndMath();
@@ -848,7 +1083,10 @@ class SurgicalPlannerApp {
 
   private syncPlannerApplyLabel() {
     const button = document.getElementById('btn-planner-apply-needle');
-    if (button) button.textContent = this.plannerNeedleMode === 'freehand' ? '規劃徒手平面內進針' : '套用導引孔進針';
+    if (!button) return;
+    if (this.plannerNeedleMode === 'freehand') button.textContent = '規劃徒手平面內進針';
+    else if (this.plannerNeedleMode === 'lap-trocar') button.textContent = '規劃經套管平面內進針';
+    else button.textContent = '套用導引孔進針';
   }
 
   private updateGuideDepthLabel() {
@@ -862,17 +1100,36 @@ class SurgicalPlannerApp {
   private bindPlannerEvents() {
     this.scene.add(this.skinMapGroup);
     this.scene.add(this.freehandEntriesGroup);
+    this.scene.add(this.lapTrocarEntriesGroup);
     this.updateGuideDepthLabel();
 
     document.getElementById('planner-click-mode')?.addEventListener('change', (e) => {
       this.plannerClickMode = (e.target as HTMLSelectElement).value as typeof this.plannerClickMode;
+      const modeDesc = this.plannerClickMode === 'probe'
+        ? '探頭套管位置'
+        : this.plannerClickMode === 'trocar-needle'
+          ? '5mm 輔助進針套管位置'
+          : '徒手進針點';
       this.plannerReport(this.plannerClickMode === 'off'
         ? '選擇「點皮膚設定」後在 3D 畫面的皮膚上點一下。'
-        : `在 3D 畫面的皮膚上點一下設定${this.plannerClickMode === 'probe' ? '探頭套管位置' : '徒手進針點'}（拖曳仍可旋轉畫面）。`);
+        : `在 3D 畫面的皮膚上點一下設定${modeDesc}（拖曳仍可旋轉畫面）。`);
     });
     document.getElementById('planner-report')?.addEventListener('click', (e) => {
       const el = e.target as HTMLElement;
       if (el.closest('[data-freehand-back]')) { this.showFreehandCandidates(); return; }
+      if (el.closest('[data-trocar-back]')) { this.showLapTrocarCandidates(); return; }
+      const presetRow = el.closest('[data-trocar-preset-index]') as HTMLElement | null;
+      if (presetRow) {
+        const cand = this.lapTrocarPresetResults[Number(presetRow.dataset.trocarPresetIndex)];
+        if (cand) this.selectLapTrocarCandidate(cand);
+        return;
+      }
+      const customRow = el.closest('[data-trocar-custom-index]') as HTMLElement | null;
+      if (customRow) {
+        const cand = this.lapTrocarCustomResults[Number(customRow.dataset.trocarCustomIndex)];
+        if (cand) this.selectLapTrocarCandidate(cand);
+        return;
+      }
       const row = el.closest('[data-freehand-index]') as HTMLElement | null;
       const entry = row ? this.freehandEntries[Number(row.dataset.freehandIndex)] : undefined;
       if (entry) this.selectFreehandEntry(entry);
@@ -903,6 +1160,7 @@ class SurgicalPlannerApp {
     });
     document.getElementById('btn-planner-apply-needle')?.addEventListener('click', () => {
       if (this.plannerNeedleMode === 'freehand') this.applyFreehandPlan();
+      else if (this.plannerNeedleMode === 'lap-trocar') this.applyLapTrocarPlan();
       else this.applyGuidedPlan();
       this.syncSlidersToState();
       this.updateKinematicsAndMath();
@@ -1019,56 +1277,109 @@ class SurgicalPlannerApp {
     );
     this.anatomy.setVesselAlert(this.latestCollision.hasCollision);
 
-    // 6. Update Thermal Ablation Zone & Coverage
-    this.instruments.setAblationPreview(this.isAblationSimActive, this.ablationDiameter);
+    // 6. Update Thermal Ablation Zone, Pull-Back & Safety Telemetry
+    this.instruments.setAblationPreview(
+      this.isAblationSimActive,
+      this.ablationDiameter,
+      this.isPullbackActive,
+      this.pullbackOffsetMm
+    );
     this.updateThermalCoverage();
+
+    // 6b. Evaluate LUS Transducer Array Acoustic Coupling
+    this.latestCoupling = evaluateArrayAcousticCoupling(
+      probePose.arrayCenter,
+      probePose.arrayAxis,
+      probePose.beamDir,
+      LUS_PROBE.image.widthMm,
+      (p) => isInsideLiver(p, 0),
+      (p) => liverNormal(p),
+      LUS_PROBE.coupling?.maxArrayEndGapMm ?? 3.5,
+      LUS_PROBE.coupling?.maxNormalDivergenceDeg ?? 42.0
+    );
 
     // 7. Update Surgical HUD Telemetry
     this.updateHUDTelemetry(needleSegment.tip);
   }
 
   /**
-   * Estimate the geometric overlap between the target-plus-margin sphere and
-   * the same world-space ellipsoid shown in the 3D scene.
+   * Estimate composite target overlap and thermal safety (heat-sink, capsule overhang,
+   * uncovered margin direction, and 3D laparoscopic surface blanching).
    */
   private updateThermalCoverage() {
     const targetCenter = this.activePreset.tumorPosition;
     const targetRadius = this.tumorDiameter * 0.5 + this.safetyMargin;
-    const coveragePercent = this.isAblationSimActive
-      ? estimateEllipsoidTargetOverlap(
-          targetCenter,
-          targetRadius,
-          this.instruments.getAblationEllipsoid()
-        )
-      : 0;
 
-    // Telemetry updates
     const coverageText = document.getElementById('hud-coverage-percent');
     const coverageRing = document.getElementById('hud-coverage-ring');
     const coverageStat = document.getElementById('ablation-coverage-stat');
     const radNecrosis = document.getElementById('ablation-rad-necrosis');
+    const uncoveredHint = document.getElementById('ablation-uncovered-hint');
+    const heatSinkStat = document.getElementById('ablation-heatsink-stat');
+    const capsuleStat = document.getElementById('ablation-capsule-stat');
 
     if (radNecrosis) {
       radNecrosis.textContent = `${(this.ablationDiameter * 0.5).toFixed(1)} mm`;
     }
 
     if (!this.isAblationSimActive) {
+      this.instruments.updateCapsularBlanching([], false);
       if (coverageText) coverageText.textContent = '— (SIMULATION OFF)';
       if (coverageRing) coverageRing.setAttribute('stroke-dashoffset', '62.8');
       if (coverageStat) coverageStat.textContent = '未啟用';
-    } else {
-      if (coverageText) {
-        coverageText.textContent = `${coveragePercent}% (GEOMETRIC ESTIMATE)`;
-        coverageText.className = 'font-bold text-xs text-amber-400';
+      if (uncoveredHint) uncoveredHint.textContent = '—';
+      if (heatSinkStat) {
+        heatSinkStat.textContent = '—';
+        heatSinkStat.className = 'text-slate-300 font-bold';
       }
-      if (coverageRing) {
-        const offset = 62.8 * (1 - coveragePercent / 100);
-        coverageRing.setAttribute('stroke-dashoffset', String(offset));
-        coverageRing.setAttribute('class', 'text-amber-400 transition-all duration-300');
+      if (capsuleStat) {
+        capsuleStat.textContent = '—';
+        capsuleStat.className = 'text-slate-300 font-bold';
       }
-      if (coverageStat) {
-        coverageStat.textContent = `${coveragePercent}% (目標體積幾何重疊估計)`;
-        coverageStat.className = 'text-amber-400 font-bold';
+      return;
+    }
+
+    const ellipsoids = this.instruments.getAblationEllipsoids();
+    const safety = evaluateAblationSafety(ellipsoids, targetCenter, targetRadius);
+    const coveragePercent = safety.coveragePercent;
+    this.instruments.updateCapsularBlanching(safety.surfaceFootprintPoints, true);
+
+    if (coverageText) {
+      coverageText.textContent = `${coveragePercent}% (GEOMETRIC ESTIMATE)`;
+      coverageText.className = coveragePercent >= 95 ? 'font-bold text-xs text-emerald-400' : 'font-bold text-xs text-amber-400';
+    }
+    if (coverageRing) {
+      const offset = 62.8 * (1 - coveragePercent / 100);
+      coverageRing.setAttribute('stroke-dashoffset', String(offset));
+      coverageRing.setAttribute('class', `${coveragePercent >= 95 ? 'text-emerald-400' : 'text-amber-400'} transition-all duration-300`);
+    }
+    if (coverageStat) {
+      coverageStat.textContent = `${coveragePercent}%${this.isPullbackActive ? ' (雙區疊加)' : ''}`;
+      coverageStat.className = coveragePercent >= 95 ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold';
+    }
+    if (uncoveredHint) {
+      uncoveredHint.textContent = safety.uncoveredDirectionLabel;
+    }
+    if (heatSinkStat) {
+      const vesselShort = safety.closestVesselName.split(' ')[0];
+      if (safety.heatSinkStatus === 'encroached') {
+        heatSinkStat.textContent = `波及血管 (${vesselShort} ${safety.minVesselGapMm.toFixed(1)}mm)`;
+        heatSinkStat.className = 'text-rose-400 font-bold';
+      } else if (safety.heatSinkStatus === 'close') {
+        heatSinkStat.textContent = `強熱沉風險 (${vesselShort} ${safety.minVesselGapMm.toFixed(1)}mm)`;
+        heatSinkStat.className = 'text-amber-300 font-bold';
+      } else {
+        heatSinkStat.textContent = `距離充足 (${safety.minVesselGapMm.toFixed(1)}mm)`;
+        heatSinkStat.className = 'text-emerald-400 font-bold';
+      }
+    }
+    if (capsuleStat) {
+      if (safety.protrudesCapsule) {
+        capsuleStat.textContent = `可能突出包膜 (${safety.capsularOverhangPercent}%)`;
+        capsuleStat.className = 'text-amber-300 font-bold';
+      } else {
+        capsuleStat.textContent = '完全位於肝實質內';
+        capsuleStat.className = 'text-emerald-400 font-bold';
       }
     }
   }
@@ -1148,34 +1459,28 @@ class SurgicalPlannerApp {
       needleDepthElem.textContent = `${this.needleDepth.toFixed(1)} mm`;
     }
 
-    // 4. Acoustic Coupling Live Telemetry
-    const probePose = this.instruments.getProbePose();
+    // 4. Transducer Array Acoustic Coupling Telemetry
     const coupBadge = document.getElementById('probe-coupling-badge');
     const coupGap = document.getElementById('probe-coupling-gap');
     const coupDiv = document.getElementById('probe-coupling-div');
-    if (probePose && coupBadge && coupGap && coupDiv) {
-      const coupling = evaluateArrayAcousticCoupling(
-        probePose.arrayCenter,
-        probePose.arrayAxis,
-        probePose.beamDir,
-        LUS_PROBE.image.widthMm,
-        LUS_PROBE.coupling?.maxArrayEndGapMm ?? 3.5,
-        LUS_PROBE.coupling?.maxNormalDivergenceDeg ?? 42.0
-      );
-      coupGap.textContent = `${coupling.maxGapMm.toFixed(1)} mm`;
-      coupDiv.textContent = `${coupling.maxDivergenceDeg.toFixed(0)}°`;
-      if (coupling.isOverhang) {
+    const coupPct = document.getElementById('probe-coupling-pct');
+    if (this.latestCoupling && coupBadge && coupGap && coupPct) {
+      const c = this.latestCoupling;
+      coupGap.textContent = c.maxGapMm >= 13.5 ? '>14 mm' : `${c.maxGapMm.toFixed(1)} mm`;
+      if (coupDiv) coupDiv.textContent = `${c.maxDivergenceDeg.toFixed(0)}°`;
+      coupPct.textContent = `${Math.round(c.coupledFraction * 100)}%`;
+      if (c.isOverhang && c.coupledFraction < 0.7) {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-rose-950 text-rose-300';
-        coupBadge.textContent = '邊緣懸空 (無接觸)';
-      } else if (!coupling.hasCoupling) {
+        coupBadge.textContent = '邊緣懸空（空氣失耦合）';
+      } else if (!c.hasCoupling) {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-amber-950 text-amber-300';
-        coupBadge.textContent = '貼合不良 (曲率過大)';
-      } else if (coupling.maxGapMm > 2.0 || coupling.maxDivergenceDeg > 28) {
+        coupBadge.textContent = '貼合不良（曲率過大）';
+      } else if (c.maxGapMm > 2.0 || c.maxDivergenceDeg > 28) {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-yellow-950 text-yellow-300';
-        coupBadge.textContent = '尚可 (建議注水加強)';
+        coupBadge.textContent = '尚可（建議注水加強）';
       } else {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300';
-        coupBadge.textContent = '良好 (緊密接觸)';
+        coupBadge.textContent = '良好（緊密接觸）';
       }
     }
   }
@@ -1226,7 +1531,12 @@ class SurgicalPlannerApp {
       this.anatomy.abdominalDome.visible = (e.target as HTMLInputElement).checked;
     });
     document.getElementById('layer-liver')?.addEventListener('change', (e) => {
-      this.anatomy.liverGroup.visible = (e.target as HTMLInputElement).checked;
+      const checked = (e.target as HTMLInputElement).checked;
+      if (getPatientAnatomyContext()) {
+        this.anatomy.patientAnatomyGroup.visible = checked;
+      } else {
+        this.anatomy.liverGroup.visible = checked;
+      }
     });
     document.getElementById('layer-couinaud')?.addEventListener('change', (e) => {
       this.anatomy.setCouinaudVisible((e.target as HTMLInputElement).checked);
@@ -1276,6 +1586,7 @@ class SurgicalPlannerApp {
       this.customProbePort = null;
       this.portSelection = selectProbePort(this.portSelection, port);
       this.clearFreehandEntries();
+      this.clearLapTrocarEntries();
       this.refreshSkinMap();
       this.poseProbeByPlanner(false);
       this.syncSlidersToState();
@@ -1285,7 +1596,17 @@ class SurgicalPlannerApp {
 
     const needleEntrySelect = document.getElementById('needle-entry-select') as HTMLSelectElement | null;
     needleEntrySelect?.addEventListener('change', (event) => {
-      const entry = (event.target as HTMLSelectElement).value as PortSelectionState['needlePort'];
+      const entry = (event.target as HTMLSelectElement).value as NeedleEntryPortId;
+      if (entry === 'custom-trocar' && !this.customNeedleTrocar) {
+        this.plannerReport('請先使用「規劃經套管平面內進針」或「點皮膚設定 → 輔助進針套管位置」選出 5mm 套管位置。');
+        this.syncTrocarSelectionUI();
+        return;
+      }
+      if (entry !== 'custom-trocar') {
+        this.instruments.setCustomNeedleTrocar(null);
+      } else if (this.customNeedleTrocar) {
+        this.instruments.setCustomNeedleTrocar(this.customNeedleTrocar.pivot, this.customNeedleTrocar.direction);
+      }
       this.portSelection = selectNeedleEntry(this.portSelection, entry);
       this.syncTrocarSelectionUI();
       this.updateKinematicsAndMath();
@@ -1396,7 +1717,15 @@ class SurgicalPlannerApp {
       this.updateKinematicsAndMath();
     });
 
-    // Thermal Ablation Toggle & Slider
+    // Color Doppler toggle & Thermal Ablation Controls
+    const btnDoppler = document.getElementById('btn-us-doppler');
+    btnDoppler?.addEventListener('click', () => {
+      this.isColorDopplerActive = !this.isColorDopplerActive;
+      btnDoppler.className = this.isColorDopplerActive
+        ? 'px-1.5 py-0.5 rounded border border-amber-400 bg-amber-950/80 text-amber-300 font-bold transition-colors'
+        : 'px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 transition-colors';
+    });
+
     const toggleAblation = document.getElementById('toggle-ablation-sim') as HTMLInputElement;
     toggleAblation?.addEventListener('change', (e) => {
       this.isAblationSimActive = (e.target as HTMLInputElement).checked;
@@ -1406,7 +1735,22 @@ class SurgicalPlannerApp {
     const inputAblationDia = document.getElementById('input-ablation-dia') as HTMLInputElement;
     inputAblationDia?.addEventListener('input', (e) => {
       this.ablationDiameter = Number((e.target as HTMLInputElement).value);
-      document.getElementById('val-ablation-dia')!.textContent = `${this.ablationDiameter.toFixed(1)} mm`;
+      const valEl = document.getElementById('val-ablation-dia');
+      if (valEl) valEl.textContent = `${this.ablationDiameter.toFixed(1)} mm`;
+      this.updateKinematicsAndMath();
+    });
+
+    const togglePullback = document.getElementById('toggle-ablation-pullback') as HTMLInputElement | null;
+    togglePullback?.addEventListener('change', (e) => {
+      this.isPullbackActive = (e.target as HTMLInputElement).checked;
+      this.updateKinematicsAndMath();
+    });
+
+    const inputPullback = document.getElementById('input-ablation-pullback') as HTMLInputElement | null;
+    inputPullback?.addEventListener('input', (e) => {
+      this.pullbackOffsetMm = Number((e.target as HTMLInputElement).value);
+      const valEl = document.getElementById('val-ablation-pullback');
+      if (valEl) valEl.textContent = `${this.pullbackOffsetMm.toFixed(0)} mm`;
       this.updateKinematicsAndMath();
     });
 
@@ -1465,7 +1809,13 @@ class SurgicalPlannerApp {
         this.safetyMargin,
         planeData,
         needleSegment.entry,
-        needleSegment.tip
+        needleSegment.tip,
+        {
+          colorDoppler: this.isColorDopplerActive,
+          coupling: this.latestCoupling,
+          ablationEllipsoids: this.instruments.getAblationEllipsoids(),
+          isAblationActive: this.isAblationSimActive
+        }
       );
     }
   };

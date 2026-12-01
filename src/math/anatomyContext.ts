@@ -25,6 +25,29 @@ export interface VesselClearanceResult {
   clinicalSafetyEstablished: false;
 }
 
+export interface PatientSceneBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minSkinZ: number;
+}
+
+export interface PatientUltrasoundSamplePoint {
+  uMm: number;
+  vMm: number;
+}
+
+export interface PatientUltrasoundPlaneData {
+  stepMm: number;
+  liver: PatientUltrasoundSamplePoint[];
+  tumor: PatientUltrasoundSamplePoint[];
+  portal_vein: PatientUltrasoundSamplePoint[];
+  hepatic_vein: PatientUltrasoundSamplePoint[];
+  ivc: PatientUltrasoundSamplePoint[];
+  ribs: PatientUltrasoundSamplePoint[];
+}
+
 export interface AnatomyContext {
   readonly kind: 'patient';
   readonly label: string;
@@ -43,6 +66,15 @@ export interface AnatomyContext {
   ribPathStatus?(start: THREE.Vector3, end: THREE.Vector3, radiusMm?: number): RibPathStatus;
   vesselClearance(start: THREE.Vector3, end: THREE.Vector3, needleRadiusMm?: number): VesselClearanceResult;
   lesions(): AnatomyLesion[];
+  sceneBounds?(): PatientSceneBounds;
+  sampleUltrasoundPlane?(
+    origin: THREE.Vector3,
+    xAxis: THREE.Vector3,
+    yAxis: THREE.Vector3,
+    halfWidthMm: number,
+    farDepthMm: number,
+    stepMm?: number
+  ): PatientUltrasoundPlaneData;
 }
 
 type ContextListener = (context: AnatomyContext | null) => void;

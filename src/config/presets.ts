@@ -33,6 +33,8 @@ export interface LesionPreset {
   };
 }
 
+export type NeedleEntryPortId = LesionPreset['suggestedNeedlePort'] | 'custom-trocar';
+
 export interface TrocarDefinition {
   id: string;
   name: string;
@@ -167,7 +169,7 @@ export const LESION_PRESETS: Record<string, LesionPreset> = {
 /** Resolve the separate probe and needle ports selected by a lesion preset. */
 export interface PortSelectionState {
   probePort: ProbePortId;
-  needlePort: LesionPreset['suggestedNeedlePort'];
+  needlePort: NeedleEntryPortId;
   needleMode: 'trocar' | 'percutaneous';
 }
 

@@ -160,6 +160,28 @@ const clearStart = new THREE.Vector3(ribX + 10, ribY + 8, 15);
 const clearEnd = new THREE.Vector3(ribX + 10, ribY + 8, -10);
 assertEqual(ribContext.ribPathStatus(clearStart, clearEnd, 0.8), 'clear', 'separate 3D path should stay clear of rib mask');
 
+// Verify Patient Mode sceneBounds() & sampleUltrasoundPlane() for main 3D + B-mode sync
+const pBounds = ribContext.sceneBounds();
+assert(pBounds.maxX > pBounds.minX && pBounds.maxY > pBounds.minY, 'sceneBounds must span patient volume');
+const pvSlice = ribContext.sampleUltrasoundPlane(
+  new THREE.Vector3(0, 0, 12),
+  new THREE.Vector3(1, 0, 0),
+  new THREE.Vector3(0, 0, -1),
+  12,
+  24,
+  2
+);
+const ribSlice = ribContext.sampleUltrasoundPlane(
+  new THREE.Vector3(0, 4, 12),
+  new THREE.Vector3(1, 0, 0),
+  new THREE.Vector3(0, 0, -1),
+  12,
+  24,
+  2
+);
+assert(pvSlice.liver.length > 0 && pvSlice.portal_vein.length > 0, 'B-mode sampler must extract patient liver and PV hits');
+assert(ribSlice.liver.length > 0 && ribSlice.ribs.length > 0, 'B-mode sampler must extract patient rib hits');
+
 resetPatientAnatomyContext();
 assertEqual(sampleLiverSurface(2.5), cachedSurface, 'cache array identity must also survive reset');
 assertEqual(cachedSurface.length, illustrativeLength, 'reset must repopulate original illustrative surface');

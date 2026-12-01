@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import {
   AnatomyContext,
   AnatomyLesion,
+  PatientSceneBounds,
+  PatientUltrasoundPlaneData,
   RibCageStatus,
   VascularStructure,
   VesselClearanceResult
@@ -425,5 +427,63 @@ export class PatientAnatomyContext implements AnatomyContext {
       centroid: dicomLpsToScene(new THREE.Vector3(...finite3(lesion.centroid_lps_mm, `${lesion.id}.centroid_lps_mm`))),
       volumeMl: lesion.ml === undefined ? undefined : Number(lesion.ml),
     }));
+  }
+
+  sceneBounds(): PatientSceneBounds {
+    const [nx, ny, nz] = this.shape;
+    const minX = this.originLps.x;
+    const maxX = this.originLps.x + (nx - 1) * this.spacingMm;
+    const minY = this.originLps.z;
+    const maxY = this.originLps.z + (nz - 1) * this.spacingMm;
+    const anteriorZ = -this.originLps.y;
+    const posteriorZ = -(this.originLps.y + (ny - 1) * this.spacingMm);
+    const midZ = (anteriorZ + posteriorZ) * 0.5;
+    return {
+      minX,
+      maxX,
+      minY,
+      maxY,
+      minSkinZ: midZ + (anteriorZ - midZ) * 0.1
+    };
+  }
+
+  sampleUltrasoundPlane(
+    origin: THREE.Vector3,
+    xAxis: THREE.Vector3,
+    yAxis: THREE.Vector3,
+    halfWidthMm: number,
+    farDepthMm: number,
+    stepMm = 1.5
+  ): PatientUltrasoundPlaneData {
+    const liverMask = this.mask('liver');
+    const tumorMask = this.mask('tumor');
+    const pvMask = this.mask('portal_vein');
+    const hvMask = this.mask('hepatic_vein');
+    const ivcMask = this.mask('ivc');
+    const ribsMask = this.mask('ribs');
+
+    const out: PatientUltrasoundPlaneData = {
+      stepMm,
+      liver: [],
+      tumor: [],
+      portal_vein: [],
+      hepatic_vein: [],
+      ivc: [],
+      ribs: []
+    };
+    const p = new THREE.Vector3();
+    for (let v = 0; v <= farDepthMm + 1e-6; v += stepMm) {
+      for (let u = -halfWidthMm; u <= halfWidthMm + 1e-6; u += stepMm) {
+        p.copy(origin).addScaledVector(xAxis, u).addScaledVector(yAxis, v);
+        const [i, j, k] = this.indexFromLps(sceneToDicomLps(p));
+        if (liverMask?.containsIndex(i, j, k)) out.liver.push({ uMm: u, vMm: v });
+        if (tumorMask?.containsIndex(i, j, k)) out.tumor.push({ uMm: u, vMm: v });
+        if (pvMask?.containsIndex(i, j, k)) out.portal_vein.push({ uMm: u, vMm: v });
+        if (hvMask?.containsIndex(i, j, k)) out.hepatic_vein.push({ uMm: u, vMm: v });
+        if (ivcMask?.containsIndex(i, j, k)) out.ivc.push({ uMm: u, vMm: v });
+        if (ribsMask?.containsIndex(i, j, k)) out.ribs.push({ uMm: u, vMm: v });
+      }
+    }
+    return out;
   }
 }

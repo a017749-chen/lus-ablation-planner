@@ -24,12 +24,17 @@ export interface InstrumentSystem {
   usSliceMesh: THREE.Mesh;
   usGuideLine: THREE.Line;
   ablationSphere: THREE.Mesh;
+  pullbackSphere: THREE.Mesh;
+  capsularBlanchGroup: THREE.Group;
   getAblationEllipsoid(): AblationEllipsoid;
+  getAblationEllipsoids(): AblationEllipsoid[];
   getProbeUSPlaneData(): ProbeUSPlaneData;
   getNeedleSegment(): { entry: THREE.Vector3; tip: THREE.Vector3 };
   updateProbe(pose: ProbePose): void;
   getProbePose(): ProbePose | null;
   setGuideExtension(from: THREE.Vector3 | null, to: THREE.Vector3 | null): void;
+  setCustomNeedleTrocar(pivot: THREE.Vector3 | null, direction?: THREE.Vector3): void;
+  syncTrocarPositions(): void;
   updateNeedle(
     mode: 'trocar' | 'percutaneous',
     trocarId: string,
@@ -41,7 +46,13 @@ export interface InstrumentSystem {
     percutaneousNormal?: THREE.Vector3
   ): void;
   setNeedleAlignmentVisuals(status: AlignmentStatus): void;
-  setAblationPreview(visible: boolean, diameterMm: number): void;
+  setAblationPreview(
+    visible: boolean,
+    diameterMm: number,
+    pullbackEnabled?: boolean,
+    pullbackOffsetMm?: number
+  ): void;
+  updateCapsularBlanching(points: THREE.Vector3[], visible: boolean): void;
   setTrocarActive(trocarId: string, active: boolean): void;
   updateWedgeVisual(
     visible: boolean,
@@ -65,14 +76,76 @@ export class InstrumentBuilder {
       trocars.set(def.id, trocarGroup);
     }
 
+    // Auxiliary 5mm custom needle trocar (placed by laparoscopic trocar planner)
+    const customTrocarDef: TrocarDefinition = {
+      id: 'custom-trocar',
+      name: '自訂 5mm 輔助進針套管',
+      type: 'subxiphoid',
+      diameter: 5,
+      pivotPosition: new THREE.Vector3(0, 0, 80),
+      defaultDirection: new THREE.Vector3(0, 0, -1),
+      description: '5mm 輔助消融穿刺套管',
+      isActive: false,
+      color: 0x38bdf8
+    };
+    const customTrocarGroup = InstrumentBuilder.createTrocarMesh(customTrocarDef);
+    customTrocarGroup.name = 'Trocar_custom-trocar';
+    customTrocarGroup.visible = false;
+    group.add(customTrocarGroup);
+    let customTrocarPivot: THREE.Vector3 | null = null;
+    let customTrocarDirection = new THREE.Vector3(0, 0, -1);
+
+    const orientTrocarMesh = (trGroup: THREE.Group, pivot: THREE.Vector3, dir: THREE.Vector3) => {
+      const unit = dir.clone().normalize();
+      trGroup.position.copy(pivot);
+      const sleeve = trGroup.getObjectByName('TrocarSleeve');
+      const valve = trGroup.getObjectByName('TrocarValve');
+      const ring = trGroup.getObjectByName('TrocarRing');
+      if (sleeve) sleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), unit);
+      if (valve && sleeve) {
+        valve.position.copy(unit).multiplyScalar(-18);
+        valve.quaternion.copy(sleeve.quaternion);
+      }
+      if (ring && sleeve) {
+        ring.quaternion.copy(sleeve.quaternion);
+        ring.rotateX(Math.PI * 0.5);
+      }
+    };
+
     // 2. Build LUS Probe
     const { probeGroup, usSliceMesh, usGuideLine, getProbePlaneData, updateProbePose, setGuideExtension, getPose } =
       InstrumentBuilder.createLUSProbe();
     group.add(probeGroup);
 
-    // 3. Build Ablation Needle & Thermal Zone
-    const { needleGroup, ablationSphere, getNeedlePts, getAblationEllipsoid, updateNeedleKinematics, setAlignmentColor } =
-      InstrumentBuilder.createAblationNeedle();
+    // 3. Build Ablation Needle & Thermal Zones
+    const {
+      needleGroup,
+      ablationSphere,
+      pullbackSphere,
+      getNeedlePts,
+      getAblationEllipsoid,
+      getAblationEllipsoids,
+      updateNeedleKinematics,
+      setAlignmentColor
+    } = InstrumentBuilder.createAblationNeedle(
+      () => customTrocarPivot,
+      () => customTrocarDirection
+    );
+    group.add(needleGroup);
+
+    // 3b. Subcapsular thermal blanching footprint rendered on liver capsule
+    const capsularBlanchGroup = new THREE.Group();
+    capsularBlanchGroup.name = 'CapsularThermalBlanching';
+    capsularBlanchGroup.visible = false;
+    group.add(capsularBlanchGroup);
+    const blanchGeom = new THREE.BufferGeometry();
+    const blanchPtsMesh = new THREE.Points(
+      blanchGeom,
+      new THREE.PointsMaterial({ color: 0xfef3c7, size: 5.5, transparent: true, opacity: 0.78, sizeAttenuation: true })
+    );
+    blanchPtsMesh.name = 'CapsularBlanchPoints';
+    capsularBlanchGroup.add(blanchPtsMesh);
+
     // 4. Build Right-Angle Wedge Visual Guide
     const { wedgeGroup, updateWedge } = InstrumentBuilder.createWedgeGuide();
     group.add(wedgeGroup);
@@ -85,17 +158,53 @@ export class InstrumentBuilder {
       usSliceMesh,
       usGuideLine,
       ablationSphere,
+      pullbackSphere,
+      capsularBlanchGroup,
       getAblationEllipsoid,
+      getAblationEllipsoids,
       getProbeUSPlaneData: getProbePlaneData,
       getNeedleSegment: getNeedlePts,
       updateProbe: updateProbePose,
       getProbePose: getPose,
       setGuideExtension,
+      setCustomNeedleTrocar: (pivot: THREE.Vector3 | null, direction?: THREE.Vector3) => {
+        if (!pivot) {
+          customTrocarPivot = null;
+          customTrocarGroup.visible = false;
+          return;
+        }
+        customTrocarPivot = pivot.clone();
+        customTrocarDirection = direction ? direction.clone().normalize() : new THREE.Vector3(0, 0, -1);
+        orientTrocarMesh(customTrocarGroup, customTrocarPivot, customTrocarDirection);
+        customTrocarGroup.visible = true;
+      },
+      syncTrocarPositions: () => {
+        for (const [id, trGroup] of trocars) {
+          const def = TROCAR_PRESETS[id];
+          if (def) orientTrocarMesh(trGroup, def.pivotPosition, def.defaultDirection);
+        }
+      },
       updateNeedle: updateNeedleKinematics,
       setNeedleAlignmentVisuals: setAlignmentColor,
-      setAblationPreview: (visible: boolean, dia: number) => {
+      setAblationPreview: (
+        visible: boolean,
+        dia: number,
+        pullbackEnabled: boolean = false,
+        pullbackOffsetMm: number = 12
+      ) => {
         ablationSphere.visible = visible;
         ablationSphere.scale.setScalar(dia / 35.0);
+        pullbackSphere.visible = visible && pullbackEnabled;
+        pullbackSphere.scale.setScalar((dia * 0.92) / 35.0);
+        pullbackSphere.position.set(0, ablationSphere.position.y - pullbackOffsetMm, 0);
+      },
+      updateCapsularBlanching: (points: THREE.Vector3[], visible: boolean) => {
+        if (!visible || !points.length) {
+          capsularBlanchGroup.visible = false;
+          return;
+        }
+        capsularBlanchGroup.visible = true;
+        blanchGeom.setFromPoints(points);
       },
       setTrocarActive: (trocarId: string, active: boolean) => {
         const tr = trocars.get(trocarId);
@@ -124,6 +233,7 @@ export class InstrumentBuilder {
       roughness: 0.25
     });
     const sleeve = new THREE.Mesh(sleeveGeom, sleeveMat);
+    sleeve.name = 'TrocarSleeve';
     // Align with trocar default direction
     sleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), def.defaultDirection);
     trGroup.add(sleeve);
@@ -136,6 +246,7 @@ export class InstrumentBuilder {
       roughness: 0.3
     });
     const valve = new THREE.Mesh(valveGeom, valveMat);
+    valve.name = 'TrocarValve';
     valve.position.addScaledVector(def.defaultDirection, -18);
     valve.quaternion.copy(sleeve.quaternion);
     trGroup.add(valve);
@@ -144,6 +255,7 @@ export class InstrumentBuilder {
     const ringGeom = new THREE.TorusGeometry(def.diameter * 0.5 + 2.5, 1.2, 12, 24);
     const ringMat = new THREE.MeshBasicMaterial({ color: def.color });
     const ring = new THREE.Mesh(ringGeom, ringMat);
+    ring.name = 'TrocarRing';
     ring.quaternion.copy(sleeve.quaternion);
     ring.rotateX(Math.PI * 0.5);
     trGroup.add(ring);
@@ -290,7 +402,10 @@ export class InstrumentBuilder {
   /**
    * Create Ablation Needle with In-Plane Neon Feedback & Thermal Ablation Necrosis Zone
    */
-  private static createAblationNeedle() {
+  private static createAblationNeedle(
+    getCustomTrocarPivot?: () => THREE.Vector3 | null,
+    getCustomTrocarDir?: () => THREE.Vector3
+  ) {
     const needleGroup = new THREE.Group();
     needleGroup.name = 'AblationNeedle';
 
@@ -345,6 +460,21 @@ export class InstrumentBuilder {
     ablationSphere.visible = false; // Enabled via toggle
     needleGroup.add(ablationSphere);
 
+    // Pull-back proximal ablation zone (secondary coagulation along shaft retract)
+    const pullbackMat = new THREE.MeshPhysicalMaterial({
+      color: 0xff9100,
+      emissive: 0x993300,
+      emissiveIntensity: 0.35,
+      transparent: true,
+      opacity: 0.30,
+      roughness: 0.3,
+      transmission: 0.3,
+      depthWrite: false
+    });
+    const pullbackSphere = new THREE.Mesh(ablationGeom, pullbackMat);
+    pullbackSphere.visible = false;
+    needleGroup.add(pullbackSphere);
+
     // Internal state tracking
     const currentEntry = new THREE.Vector3();
     const currentTip = new THREE.Vector3();
@@ -354,11 +484,11 @@ export class InstrumentBuilder {
       tip: currentTip.clone()
     });
 
-    const getAblationEllipsoid = (): AblationEllipsoid => {
+    const ellipsoidFromMesh = (mesh: THREE.Mesh): AblationEllipsoid => {
       needleGroup.updateWorldMatrix(true, true);
-      const center = ablationSphere.getWorldPosition(new THREE.Vector3());
-      const orientation = ablationSphere.getWorldQuaternion(new THREE.Quaternion());
-      const scale = ablationSphere.scale.x;
+      const center = mesh.getWorldPosition(new THREE.Vector3());
+      const orientation = mesh.getWorldQuaternion(new THREE.Quaternion());
+      const scale = mesh.scale.x;
       return {
         center,
         axisX: new THREE.Vector3(1, 0, 0).applyQuaternion(orientation).normalize(),
@@ -368,6 +498,14 @@ export class InstrumentBuilder {
         radiusY: 17.5 * 1.15 * scale,
         radiusZ: 17.5 * scale
       };
+    };
+
+    const getAblationEllipsoid = (): AblationEllipsoid => ellipsoidFromMesh(ablationSphere);
+
+    const getAblationEllipsoids = (): AblationEllipsoid[] => {
+      const list = [ellipsoidFromMesh(ablationSphere)];
+      if (pullbackSphere.visible) list.push(ellipsoidFromMesh(pullbackSphere));
+      return list;
     };
 
     const updateNeedleKinematics = (
@@ -384,9 +522,15 @@ export class InstrumentBuilder {
       let normal: THREE.Vector3;
 
       if (mode === 'trocar') {
-        const def = TROCAR_PRESETS[trocarId] || TROCAR_PRESETS['subcostal'];
-        pivot = def.pivotPosition;
-        normal = def.defaultDirection;
+        const customPivot = trocarId === 'custom-trocar' ? getCustomTrocarPivot?.() : null;
+        if (customPivot) {
+          pivot = customPivot;
+          normal = getCustomTrocarDir?.() ?? new THREE.Vector3(0, 0, -1);
+        } else {
+          const def = TROCAR_PRESETS[trocarId] || TROCAR_PRESETS['subcostal'];
+          pivot = def.pivotPosition;
+          normal = def.defaultDirection;
+        }
       } else {
         pivot = percutaneousPivot;
         normal = percutaneousNormal ? percutaneousNormal.clone().normalize() : new THREE.Vector3(0, 0, -1);
@@ -412,7 +556,9 @@ export class InstrumentBuilder {
       // The cone's apex is 4 mm past its local origin, so place that apex at
       // the kinematic tip. The ellipsoid center shares the same needle axis.
       tipMesh.position.set(0, depth - 4, 0);
+      const pullbackDelta = ablationSphere.position.y - pullbackSphere.position.y;
       ablationSphere.position.set(0, depth - 4, 0);
+      pullbackSphere.position.set(0, depth - 4 - pullbackDelta, 0);
 
       currentEntry.copy(fulcrum.pivot);
       currentTip.copy(fulcrum.tip);
@@ -434,7 +580,16 @@ export class InstrumentBuilder {
       shaftMat.emissiveIntensity = status === 'IN_PLANE' ? 0.7 : 0.2;
     };
 
-    return { needleGroup, ablationSphere, getNeedlePts, getAblationEllipsoid, updateNeedleKinematics, setAlignmentColor };
+    return {
+      needleGroup,
+      ablationSphere,
+      pullbackSphere,
+      getNeedlePts,
+      getAblationEllipsoid,
+      getAblationEllipsoids,
+      updateNeedleKinematics,
+      setAlignmentColor
+    };
   }
 
   /**

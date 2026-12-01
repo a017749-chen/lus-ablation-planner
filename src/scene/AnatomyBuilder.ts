@@ -4,6 +4,8 @@ import { TROCAR_PRESETS } from '../config/presets';
 import { ANTERIOR_SKIN_SURFACE, getAnteriorSkinSurfaceNormal, getAnteriorSkinSurfacePoint } from '../math/skinSurface';
 import { COSTAL_MARGIN, costalMarginPoint } from '../math/anatomyShapes';
 import { buildIllustrativeLobes } from './LiverLobeBuilder';
+import { PatientAnatomyContext } from '../math/patientAnatomy';
+import { AnatomyContext } from '../math/anatomyContext';
 import { CouinaudBuilder, CouinaudVisualElements } from './CouinaudSegments';
 
 export interface AnatomyMeshes {
@@ -15,6 +17,7 @@ export interface AnatomyMeshes {
   intercostalRibs: THREE.Group;
   landmarks: THREE.Group;
   liverGroup: THREE.Group;
+  patientAnatomyGroup: THREE.Group;
   tumorMesh: THREE.Mesh;
   marginMesh: THREE.Mesh;
   vesselsGroup: THREE.Group;
@@ -24,6 +27,7 @@ export interface AnatomyMeshes {
   setVesselAlert(isAlert: boolean): void;
   setSkinOpacity(opacity: number): void;
   updatePercutaneousIncision(position: THREE.Vector3): void;
+  syncPatientAnatomy(context: AnatomyContext | null): void;
   setCouinaudVisible(visible: boolean): void;
 }
 
@@ -102,9 +106,19 @@ export class AnatomyBuilder {
       clearcoat: 0.15,
       clearcoatRoughness: 0.3
     });
-    const skinDome = new THREE.Mesh(skinGeom, skinMat);
+    const skinDome = new THREE.Mesh<THREE.BufferGeometry, THREE.MeshPhysicalMaterial>(skinGeom, skinMat);
     skinDome.name = 'RealisticEpidermalSkin';
     group.add(skinDome);
+    const illustrativeSkinGeom: THREE.BufferGeometry = skinGeom;
+
+    // Save baseline illustrative trocar pivots & directions for reset from patient mode
+    const defaultTrocarSnapshots = new Map<string, { pivot: THREE.Vector3; dir: THREE.Vector3 }>();
+    for (const [id, def] of Object.entries(TROCAR_PRESETS)) {
+      defaultTrocarSnapshots.set(id, {
+        pivot: def.pivotPosition.clone(),
+        dir: def.defaultDirection.clone()
+      });
+    }
 
     // Skin Incision Markers (Trocar and needle entry sites on skin surface)
     const skinIncisionMarkers = new THREE.Group();
@@ -382,6 +396,72 @@ export class AnatomyBuilder {
     }
     group.add(vesselsGroup);
 
+    const patientAnatomyGroup = new THREE.Group();
+    patientAnatomyGroup.name = 'PatientAnatomyRoot';
+    patientAnatomyGroup.visible = false;
+    group.add(patientAnatomyGroup);
+
+    const clearPatientGroup = () => {
+      for (const child of [...patientAnatomyGroup.children]) {
+        patientAnatomyGroup.remove(child);
+        const pts = child as THREE.Points;
+        pts.geometry?.dispose();
+        (pts.material as THREE.Material | undefined)?.dispose();
+      }
+    };
+
+    const buildPatientSkinGeometry = (context: AnatomyContext): THREE.BufferGeometry | null => {
+      const bounds = context.sceneBounds?.();
+      if (!bounds) return null;
+      const nx = 44;
+      const ny = 44;
+      const grid: (THREE.Vector3 | null)[][] = [];
+      for (let ix = 0; ix < nx; ix++) {
+        const col: (THREE.Vector3 | null)[] = [];
+        const x = bounds.minX + (ix / (nx - 1)) * (bounds.maxX - bounds.minX);
+        for (let iy = 0; iy < ny; iy++) {
+          const y = bounds.minY + (iy / (ny - 1)) * (bounds.maxY - bounds.minY);
+          const p = getAnteriorSkinSurfacePoint(x, y, 0);
+          col.push(p && p.z >= bounds.minSkinZ ? p : null);
+        }
+        grid.push(col);
+      }
+
+      const positions: number[] = [];
+      const pushTri = (a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3) => {
+        positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+      };
+      for (let ix = 0; ix < nx - 1; ix++) {
+        for (let iy = 0; iy < ny - 1; iy++) {
+          const p00 = grid[ix][iy];
+          const p10 = grid[ix + 1][iy];
+          const p01 = grid[ix][iy + 1];
+          const p11 = grid[ix + 1][iy + 1];
+          if (p00 && p10 && p01 && p11) {
+            pushTri(p00, p10, p11);
+            pushTri(p00, p11, p01);
+          }
+        }
+      }
+      if (!positions.length) return null;
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geom.computeVertexNormals();
+      return geom;
+    };
+
+    const updateIncisionMarkerPose = (name: string, x: number, y: number) => {
+      const marker = skinIncisionMarkers.getObjectByName(name);
+      if (!marker) return;
+      const pt = getAnteriorSkinSurfacePoint(x, y, 1);
+      const n = getAnteriorSkinSurfaceNormal(x, y);
+      marker.visible = !!pt && !!n;
+      if (pt && n) {
+        marker.position.copy(pt);
+        marker.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+      }
+    };
+
     // Methods
     const updateTumor = (pos: THREE.Vector3, diameter: number, margin: number) => {
       tumorMesh.position.copy(pos);
@@ -423,6 +503,95 @@ export class AnatomyBuilder {
       }
     };
 
+    const syncPatientAnatomy = (context: AnatomyContext | null) => {
+      clearPatientGroup();
+      if (!context) {
+        patientAnatomyGroup.visible = false;
+        liverGroup.visible = true;
+        couinaud.group.visible = true;
+        vesselsGroup.visible = true;
+        intercostalRibs.visible = true;
+        costalMarginLine.visible = true;
+        if (skinDome.geometry !== illustrativeSkinGeom) {
+          skinDome.geometry.dispose();
+          skinDome.geometry = illustrativeSkinGeom;
+        }
+        for (const [id, snap] of defaultTrocarSnapshots) {
+          if (TROCAR_PRESETS[id]) {
+            TROCAR_PRESETS[id].pivotPosition.copy(snap.pivot);
+            TROCAR_PRESETS[id].defaultDirection.copy(snap.dir);
+          }
+        }
+        updateIncisionMarkerPose('UmbilicalIncision', TROCAR_PRESETS.umbilical.pivotPosition.x, TROCAR_PRESETS.umbilical.pivotPosition.y);
+        updateIncisionMarkerPose('SubxiphoidIncision', TROCAR_PRESETS.subxiphoid.pivotPosition.x, TROCAR_PRESETS.subxiphoid.pivotPosition.y);
+        updateIncisionMarkerPose('SubcostalIncision', TROCAR_PRESETS.subcostal.pivotPosition.x, TROCAR_PRESETS.subcostal.pivotPosition.y);
+        updateIncisionMarkerPose('ITTIncision', TROCAR_PRESETS.itt.pivotPosition.x, TROCAR_PRESETS.itt.pivotPosition.y);
+        return;
+      }
+
+      patientAnatomyGroup.visible = true;
+      liverGroup.visible = false;
+      couinaud.group.visible = false;
+      vesselsGroup.visible = false;
+      abdominalDome.visible = false;
+      intercostalRibs.visible = false;
+      costalMarginLine.visible = false;
+
+      if (context instanceof PatientAnatomyContext) {
+        const specs: Array<[Parameters<PatientAnatomyContext['displaySurfacePoints']>[0], number, number, number, number]> = [
+          ['liver', 0xf37b62, 4.0, 0.36, 2.4],
+          ['portal_vein', 0xab47bc, 2.0, 0.9, 2.8],
+          ['hepatic_vein', 0x26c6da, 2.0, 0.9, 2.8],
+          ['ivc', 0x1e88e5, 2.0, 0.9, 3.0],
+          ['ribs', 0xfbbf24, 2.5, 0.48, 2.5],
+        ];
+        for (const [name, color, spacing, opacity, size] of specs) {
+          const pts = context.displaySurfacePoints(name, Math.max(spacing, context.spacingMm));
+          if (!pts.length) continue;
+          const geom = new THREE.BufferGeometry().setFromPoints(pts);
+          const mat = new THREE.PointsMaterial({ color, size, transparent: true, opacity });
+          const cloud = new THREE.Points(geom, mat);
+          cloud.name = `MainScene-Patient-${name}`;
+          patientAnatomyGroup.add(cloud);
+        }
+      }
+
+      const patientSkinGeom = buildPatientSkinGeometry(context);
+      if (patientSkinGeom) {
+        if (skinDome.geometry !== illustrativeSkinGeom) skinDome.geometry.dispose();
+        skinDome.geometry = patientSkinGeom;
+      }
+
+      // Project standard trocars onto patient's anterior abdominal wall if outside footprint
+      const bounds = context.sceneBounds?.();
+      if (bounds) {
+        const spanX = bounds.maxX - bounds.minX;
+        const spanY = bounds.maxY - bounds.minY;
+        const targets: Record<string, [number, number]> = {
+          umbilical: [bounds.minX + spanX * 0.5, bounds.minY + spanY * 0.25],
+          subxiphoid: [bounds.minX + spanX * 0.54, bounds.minY + spanY * 0.72],
+          subcostal: [bounds.minX + spanX * 0.28, bounds.minY + spanY * 0.45],
+          itt: [bounds.minX + spanX * 0.18, bounds.minY + spanY * 0.68],
+        };
+        for (const [id, [tx, ty]] of Object.entries(targets)) {
+          const snap = defaultTrocarSnapshots.get(id);
+          const def = TROCAR_PRESETS[id];
+          if (!def || !snap) continue;
+          const existing = getAnteriorSkinSurfacePoint(snap.pivot.x, snap.pivot.y, 0);
+          const chosen = existing && existing.z >= bounds.minSkinZ ? existing : getAnteriorSkinSurfacePoint(tx, ty, 0);
+          if (chosen) {
+            def.pivotPosition.copy(chosen);
+            const normal = getAnteriorSkinSurfaceNormal(chosen.x, chosen.y);
+            if (normal) def.defaultDirection.copy(normal).negate();
+          }
+        }
+      }
+      updateIncisionMarkerPose('UmbilicalIncision', TROCAR_PRESETS.umbilical.pivotPosition.x, TROCAR_PRESETS.umbilical.pivotPosition.y);
+      updateIncisionMarkerPose('SubxiphoidIncision', TROCAR_PRESETS.subxiphoid.pivotPosition.x, TROCAR_PRESETS.subxiphoid.pivotPosition.y);
+      updateIncisionMarkerPose('SubcostalIncision', TROCAR_PRESETS.subcostal.pivotPosition.x, TROCAR_PRESETS.subcostal.pivotPosition.y);
+      updateIncisionMarkerPose('ITTIncision', TROCAR_PRESETS.itt.pivotPosition.x, TROCAR_PRESETS.itt.pivotPosition.y);
+    };
+
     return {
       group,
       abdominalDome,
@@ -432,6 +601,7 @@ export class AnatomyBuilder {
       intercostalRibs,
       landmarks,
       liverGroup,
+      patientAnatomyGroup,
       tumorMesh,
       marginMesh,
       vesselsGroup,
@@ -441,6 +611,7 @@ export class AnatomyBuilder {
       setVesselAlert,
       setSkinOpacity,
       updatePercutaneousIncision,
+      syncPatientAnatomy,
       setCouinaudVisible: (visible: boolean) => couinaud.setVisible(visible)
     };
   }
