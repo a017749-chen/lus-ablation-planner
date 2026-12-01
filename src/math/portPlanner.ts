@@ -9,7 +9,7 @@ import {
   sampleLiverSurface,
   segmentCrossesLiver
 } from './anatomyShapes';
-import { getPatientAnatomyContext } from './anatomyContext';
+import { getPatientAnatomyContext, PatientSceneBounds } from './anatomyContext';
 import { CollisionDetector } from './collision';
 import { getAnteriorSkinSurfaceNormal, getAnteriorSkinSurfacePoint } from './skinSurface';
 import { guideLateralAtDepth, guideLine, isInLinearImage, poseFromParts, ProbePose, toImage } from './sideViewProbe';
@@ -88,7 +88,9 @@ export type Reason =
   | 'target-not-centerable'
   | 'needle-hits-probe'
   | 'needle-blind-in-liver'
-  | 'needle-too-steep';
+  | 'needle-too-steep'
+  | 'same-trocar-port'
+  | 'trocar-ports-too-close';
 
 export type Warning = 'over-rib-cage' | 'needle-near-beam-axis' | 'rib-path-not-evaluable';
 
@@ -112,6 +114,8 @@ export const REASON_TEXT: Record<Reason | Warning, string> = {
   'needle-hits-probe': '針會碰到探頭（要從探頭尖端旁邊進肝）',
   'needle-blind-in-liver': '針在肝內有一段跑在影像外，看不到',
   'needle-too-steep': '針太接近聲束方向，影像上看不清楚',
+  'same-trocar-port': '穿刺針與超音波探頭不可共用同一套管',
+  'trocar-ports-too-close': '兩個套管距離過近（< 40 mm），體外器械柄易互撞',
   'over-rib-cage': '在肋骨區上方（需經肋間）',
   'needle-near-beam-axis': '針幾乎與聲束平行，影像上不易看見',
   'rib-path-not-evaluable': '未提供 patient-specific ribs，完整肋骨路徑碰撞不可評估'
@@ -416,6 +420,11 @@ export interface SkinMapCell {
   overRibCage: boolean;
 }
 
+export function activeSkinGridBounds(): PatientSceneBounds {
+  const patient = getPatientAnatomyContext();
+  return patient?.sceneBounds?.() ?? { minX: -140, maxX: 140, minY: -150, maxY: 150, minSkinZ: 5 };
+}
+
 /** Feasibility of every skin grid point, for drawing on the skin. */
 export function buildSkinMap(
   target: THREE.Vector3,
@@ -428,11 +437,12 @@ export function buildSkinMap(
   // Thin the windows for the map; the per-click evaluation uses all of them.
   const stride = Math.max(1, Math.floor(windows.length / 250));
   const mapWindows = windows.filter((_, i) => i % stride === 0);
+  const bounds = activeSkinGridBounds();
   const cells: SkinMapCell[] = [];
-  for (let x = -140; x <= 140; x += stepMm) {
-    for (let y = -150; y <= 150; y += stepMm) {
+  for (let x = bounds.minX; x <= bounds.maxX; x += stepMm) {
+    for (let y = bounds.minY; y <= bounds.maxY; y += stepMm) {
       const skin = getAnteriorSkinSurfacePoint(x, y);
-      if (!skin || skin.z < 5) continue; // stay on the anterior abdominal wall
+      if (!skin || skin.z < bounds.minSkinZ) continue; // stay on the anterior abdominal wall
       cells.push({
         skin,
         probeOk: evaluateProbePort(skin, target, spec, mapWindows).feasible,
@@ -709,11 +719,12 @@ export function solveFreehandNeedle(
   const fail = (r: Reason | undefined) => { if (r) failures.set(r, (failures.get(r) ?? 0) + 1); };
   const coarse: FreehandPlanEntry[] = [];
   let checkedCount = 0;
+  const bounds = activeSkinGridBounds();
   // Stage 1: coarse candidate search.
-  for (let x = -140; x <= 140; x += stepMm) {
-    for (let y = -150; y <= 150; y += stepMm) {
+  for (let x = bounds.minX; x <= bounds.maxX; x += stepMm) {
+    for (let y = bounds.minY; y <= bounds.maxY; y += stepMm) {
       const skin = getAnteriorSkinSurfacePoint(x, y);
-      if (!skin || skin.z < 5) continue;
+      if (!skin || skin.z < bounds.minSkinZ) continue;
       checkedCount++;
       const result = evaluateFreehandPlan(pivot, skin, target, spec, windows, limits);
       if (result.entry) coarse.push(result.entry);
@@ -733,6 +744,238 @@ export function solveFreehandNeedle(
     reasons: entries.length ? [] : summarise(failures),
     entries,
     coarseCount: coarse.length,
+    checkedCount
+  };
+}
+
+export const TROCAR_MIN_SEPARATION_MM = 40;
+export const CAMERA_PORT_MIN_SEPARATION_MM = 35;
+
+export interface TrocarNeedleMargins extends FreehandMargins {
+  portSeparation: Margin;
+}
+
+export interface TrocarNeedleCandidate {
+  portId: string;
+  portName: string;
+  isPreset: boolean;
+  pivot: THREE.Vector3;
+  feasible: boolean;
+  reasons: Reason[];
+  warnings: Warning[];
+  portSeparationMm: number;
+  tiltDeg: number;
+  entry?: RefinedFreehandEntry;
+  margins?: TrocarNeedleMargins;
+}
+
+export interface TrocarNeedlePlan {
+  feasible: boolean;
+  reasons: Reason[];
+  presetResults: TrocarNeedleCandidate[];
+  customEntries: TrocarNeedleCandidate[];
+  checkedCount: number;
+}
+
+/**
+ * Evaluate a laparoscopic trocar working port for in-plane LUS-guided needle ablation.
+ * Enforces port separation (avoiding extracorporeal instrument clash with the LUS probe
+ * and optional camera port), trocar tilt limit, intra-abdominal path clearance, and full
+ * coplanar in-plane imaging by the LUS probe at `probePivot`.
+ */
+export function evaluateTrocarNeedlePort(
+  probePivot: THREE.Vector3,
+  needlePivot: THREE.Vector3,
+  target: THREE.Vector3,
+  opts: {
+    portId?: string;
+    portName?: string;
+    isPreset?: boolean;
+    cameraPivot?: THREE.Vector3;
+  } = {},
+  spec: LusProbeSpec = LUS_PROBE,
+  windows: AcousticWindow[] = findAcousticWindows(target, spec),
+  limits = FREEHAND_LIMITS
+): TrocarNeedleCandidate {
+  const portId = opts.portId ?? 'custom-trocar';
+  const portName = opts.portName ?? `自訂 5mm 套管 (${needlePivot.x.toFixed(0)}, ${needlePivot.y.toFixed(0)})`;
+  const isPreset = opts.isPreset ?? false;
+  const portSeparationMm = probePivot.distanceTo(needlePivot);
+  const dir = target.clone().sub(needlePivot).normalize();
+  const tiltDeg = skinTiltDeg(needlePivot, dir);
+  const path = checkNeedlePath(needlePivot, target);
+  const warnings = [...path.warnings];
+  const reasons: Reason[] = [];
+
+  if (portSeparationMm < 1e-3) {
+    reasons.push('same-trocar-port');
+  } else if (portSeparationMm < TROCAR_MIN_SEPARATION_MM) {
+    reasons.push('trocar-ports-too-close');
+  }
+  if (opts.cameraPivot && opts.cameraPivot.distanceTo(needlePivot) < CAMERA_PORT_MIN_SEPARATION_MM) {
+    if (!reasons.includes('trocar-ports-too-close')) reasons.push('trocar-ports-too-close');
+  }
+  if (tiltDeg > spec.maxTrocarTiltDeg) {
+    reasons.push('trocar-tilt');
+  }
+  if (!path.feasible) {
+    for (const r of path.reasons) {
+      if (!reasons.includes(r)) reasons.push(r);
+    }
+  }
+
+  // Ensure extracorporeal-to-liver segment just inside the trocar stays beneath the skin
+  if (needlePivot.distanceTo(target) > 6) {
+    const insideTrocar = needlePivot.clone().addScaledVector(dir, 5);
+    if (!isUnderSkin(insideTrocar)) {
+      reasons.push('shaft-outside-body');
+    }
+  }
+
+  if (reasons.length > 0) {
+    return {
+      portId,
+      portName,
+      isPreset,
+      pivot: needlePivot.clone(),
+      feasible: false,
+      reasons,
+      warnings,
+      portSeparationMm,
+      tiltDeg
+    };
+  }
+
+  const probeRes = poseProbeForNeedle(
+    probePivot,
+    needlePivot,
+    target,
+    spec,
+    windows,
+    limits,
+    REFINEMENT.fineBlindStepMm
+  );
+  if (!probeRes.solution) {
+    return {
+      portId,
+      portName,
+      isPreset,
+      pivot: needlePivot.clone(),
+      feasible: false,
+      reasons: probeRes.reasons,
+      warnings,
+      portSeparationMm,
+      tiltDeg
+    };
+  }
+
+  const baseEntry: FreehandPlanEntry = {
+    skin: needlePivot.clone(),
+    needle: path,
+    probe: probeRes.solution,
+    warnings
+  };
+  const margins = freehandMargins(baseEntry, target, spec, limits);
+  // Check neighborhood robustness for custom trocar skin candidates
+  let robust = true;
+  if (!isPreset) {
+    const { skinToleranceMm: r, skinStepMm: step } = REFINEMENT;
+    for (let dx = -r; dx <= r + 1e-9 && robust; dx += step) {
+      for (let dy = -r; dy <= r + 1e-9 && robust; dy += step) {
+        if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) continue;
+        const p = getAnteriorSkinSurfacePoint(needlePivot.x + dx, needlePivot.y + dy);
+        if (!p || p.distanceTo(probePivot) < TROCAR_MIN_SEPARATION_MM) {
+          robust = false;
+          break;
+        }
+        const check = evaluateFreehandPlan(probePivot, p, target, spec, windows, limits, REFINEMENT.fineBlindStepMm);
+        if (!check.entry) robust = false;
+      }
+    }
+  }
+
+  const refined: RefinedFreehandEntry = { ...baseEntry, margins, robust };
+  const trocarMargins: TrocarNeedleMargins = {
+    ...margins,
+    portSeparation: atLeast(portSeparationMm, TROCAR_MIN_SEPARATION_MM)
+  };
+  return {
+    portId,
+    portName,
+    isPreset,
+    pivot: needlePivot.clone(),
+    feasible: true,
+    reasons: [],
+    warnings,
+    portSeparationMm,
+    tiltDeg,
+    entry: refined,
+    margins: trocarMargins
+  };
+}
+
+/**
+ * Evaluate both standard laparoscopic working trocars and candidate anterior-wall 5mm
+ * needle-trocar locations that remain coplanar with the LUS probe at `probePivot`.
+ */
+export function solveLaparoscopicTrocarPorts(
+  probePivot: THREE.Vector3,
+  target: THREE.Vector3,
+  presetTrocars: Array<{ id: string; name: string; pivot: THREE.Vector3 }>,
+  cameraPivot?: THREE.Vector3,
+  stepMm = 12,
+  spec: LusProbeSpec = LUS_PROBE,
+  limits = FREEHAND_LIMITS
+): TrocarNeedlePlan {
+  const windows = findAcousticWindows(target, spec);
+  const failures = new Map<Reason, number>();
+  const fail = (r: Reason | undefined) => {
+    if (r) failures.set(r, (failures.get(r) ?? 0) + 1);
+  };
+
+  const presetResults = presetTrocars.map(t => {
+    const res = evaluateTrocarNeedlePort(
+      probePivot,
+      t.pivot,
+      target,
+      { portId: t.id, portName: t.name, isPreset: true, cameraPivot },
+      spec,
+      windows,
+      limits
+    );
+    if (!res.feasible) fail(res.reasons[0]);
+    return res;
+  });
+
+  const bounds = activeSkinGridBounds();
+  const customEntries: TrocarNeedleCandidate[] = [];
+  let checkedCount = 0;
+  for (let x = bounds.minX; x <= bounds.maxX; x += stepMm) {
+    for (let y = bounds.minY; y <= bounds.maxY; y += stepMm) {
+      const skin = getAnteriorSkinSurfacePoint(x, y);
+      if (!skin || skin.z < bounds.minSkinZ) continue;
+      checkedCount++;
+      const res = evaluateTrocarNeedlePort(
+        probePivot,
+        skin,
+        target,
+        { isPreset: false, cameraPivot },
+        spec,
+        windows,
+        limits
+      );
+      if (res.feasible) customEntries.push(res);
+      else fail(res.reasons[0]);
+    }
+  }
+  customEntries.sort((a, b) => (a.entry?.needle.lengthMm ?? Infinity) - (b.entry?.needle.lengthMm ?? Infinity));
+
+  const feasible = presetResults.some(r => r.feasible) || customEntries.length > 0;
+  return {
+    feasible,
+    reasons: feasible ? [] : summarise(failures),
+    presetResults,
+    customEntries,
     checkedCount
   };
 }

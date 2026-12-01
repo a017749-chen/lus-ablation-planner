@@ -1,16 +1,33 @@
 import * as THREE from 'three';
 import { FulcrumKinematics } from '../math/kinematics';
 import { AlignmentResult } from '../math/alignmentEngine';
-import { closestPointInUltrasoundSector, getSphereSlabIntersection } from '../math/ultrasoundGeometry';
+import {
+  ArrayCouplingMetrics,
+  closestPointInUltrasoundSector,
+  getSphereSlabIntersection,
+  intersectEllipsoidWithPlane,
+  intersectVesselsWithPlane,
+  VesselPlaneIntersection
+} from '../math/ultrasoundGeometry';
 import { ProbeUSPlaneData } from '../scene/Instruments';
 import { LUS_PROBE } from '../config/probe';
 import { guideDirection2D } from '../math/sideViewProbe';
+import { CollisionDetector } from '../math/collision';
+import { AblationEllipsoid } from '../math/coverage';
+import { getPatientAnatomyContext } from '../math/anatomyContext';
 
 export interface UltrasoundSimParams {
   canvas: HTMLCanvasElement;
   tumorPosition: THREE.Vector3;
   tumorDiameter: number;
   safetyMargin: number;
+}
+
+export interface UltrasoundRenderOptions {
+  colorDoppler?: boolean;
+  coupling?: ArrayCouplingMetrics;
+  ablationEllipsoids?: AblationEllipsoid[];
+  isAblationActive?: boolean;
 }
 
 export class UltrasoundSim {
@@ -69,7 +86,8 @@ export class UltrasoundSim {
     safetyMargin: number,
     probePlane: ProbeUSPlaneData,
     needleEntry: THREE.Vector3,
-    needleTip: THREE.Vector3
+    needleTip: THREE.Vector3,
+    options: UltrasoundRenderOptions = {}
   ) {
     const ctx = this.ctx;
     const w = this.canvas.width;
@@ -97,20 +115,210 @@ export class UltrasoundSim {
     imageRect();
     ctx.clip();
 
+    const patient = getPatientAnatomyContext();
+    const patientSlice = patient?.sampleUltrasoundPlane?.(
+      probePlane.origin,
+      probePlane.xAxis,
+      probePlane.yAxis,
+      probePlane.halfWidthMm,
+      probePlane.farDepthMm,
+      1.6
+    );
+
     // 2. Liver parenchyma base texture with depth attenuation (TGC)
-    const tgcGrad = ctx.createLinearGradient(0, apexY + startRadius, 0, apexY + maxRadius);
-    tgcGrad.addColorStop(0.0, 'rgba(55, 65, 60, 0.95)');
-    tgcGrad.addColorStop(0.5, 'rgba(38, 48, 44, 0.9)');
-    tgcGrad.addColorStop(1.0, 'rgba(15, 20, 18, 0.85)');
-    ctx.fillStyle = tgcGrad;
-    ctx.fillRect(0, 0, w, h);
+    if (patientSlice) {
+      // Peritoneal dark background + TGC-modulated mask-backed liver parenchyma
+      ctx.fillStyle = '#06090f';
+      ctx.fillRect(apexX - halfWidthPx, apexY + startRadius, halfWidthPx * 2, maxRadius - startRadius);
+      const cellPx = Math.max(2, patientSlice.stepMm * scale + 0.6);
+      for (const pt of patientSlice.liver) {
+        const tgc = Math.max(0.28, 1.0 - (pt.vMm / depthSpan) * 0.65);
+        const r = Math.round(48 * tgc);
+        const g = Math.round(58 * tgc);
+        const b = Math.round(54 * tgc);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(
+          apexX + pt.uMm * scale - cellPx * 0.5,
+          apexY + pt.vMm * scale - cellPx * 0.5,
+          cellPx,
+          cellPx
+        );
+      }
+      ctx.globalAlpha = 0.25;
+      ctx.drawImage(this.speckleCanvas, 0, 0, w, h);
+      ctx.globalAlpha = 1.0;
+    } else {
+      const tgcGrad = ctx.createLinearGradient(0, apexY + startRadius, 0, apexY + maxRadius);
+      tgcGrad.addColorStop(0.0, 'rgba(55, 65, 60, 0.95)');
+      tgcGrad.addColorStop(0.5, 'rgba(38, 48, 44, 0.9)');
+      tgcGrad.addColorStop(1.0, 'rgba(15, 20, 18, 0.85)');
+      ctx.fillStyle = tgcGrad;
+      ctx.fillRect(0, 0, w, h);
 
-    // Dynamic acoustic speckle blend
-    ctx.globalAlpha = 0.35;
-    ctx.drawImage(this.speckleCanvas, 0, 0, w, h);
-    ctx.globalAlpha = 1.0;
+      // Dynamic acoustic speckle blend
+      ctx.globalAlpha = 0.35;
+      ctx.drawImage(this.speckleCanvas, 0, 0, w, h);
+      ctx.globalAlpha = 1.0;
+    }
 
-    // 3. Draw only the actual sphere intersection with the 1.5mm scan slab.
+    // 2b. Hyperechoic anterior liver capsule contour from coupling station gaps
+    if (options.coupling && options.coupling.stationGapsMm.length > 1) {
+      const gaps = options.coupling.stationGapsMm;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < gaps.length; i++) {
+        const g = gaps[i];
+        if (g >= 13.5) {
+          started = false;
+          continue;
+        }
+        const uMm = -probePlane.halfWidthMm + (i / (gaps.length - 1)) * (probePlane.halfWidthMm * 2);
+        const cx = apexX + uMm * scale;
+        const cy = apexY + Math.max(probePlane.nearDepthMm, g) * scale;
+        if (!started) {
+          ctx.moveTo(cx, cy);
+          started = true;
+        } else {
+          ctx.lineTo(cx, cy);
+        }
+      }
+      ctx.strokeStyle = 'rgba(220, 240, 232, 0.75)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+    }
+
+    // 2c. Hepatic vascular cross-sections & Color Doppler (PV / HV / IVC)
+    const pulsatility = 0.78 + 0.22 * Math.sin(this.time * 3.5);
+    const dopplerColor = (cosine: number, alpha = 0.82): string => {
+      const mag = Math.min(1, Math.abs(cosine) * pulsatility);
+      if (cosine >= 0) {
+        const g = Math.round(60 + 135 * mag);
+        return `rgba(255, ${g}, 20, ${alpha})`;
+      }
+      const g = Math.round(95 + 135 * mag);
+      return `rgba(10, ${g}, 255, ${alpha})`;
+    };
+
+    if (patientSlice) {
+      // Mask-backed Patient Mode vessels & rib acoustic shadows
+      const vCellPx = Math.max(2.2, patientSlice.stepMm * scale + 0.8);
+      for (const pt of patientSlice.ribs) {
+        const rx = apexX + pt.uMm * scale;
+        const ry = apexY + pt.vMm * scale;
+        ctx.fillStyle = 'rgba(245, 250, 255, 0.92)';
+        ctx.fillRect(rx - vCellPx * 0.5, ry - vCellPx * 0.5, vCellPx, vCellPx);
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.88)';
+        ctx.fillRect(rx - vCellPx * 0.5, ry + vCellPx * 0.5, vCellPx, apexY + maxRadius - ry);
+      }
+
+      const drawPatientVesselPts = (
+        pts: Array<{ uMm: number; vMm: number }>,
+        wallStroke: string,
+        fillCol: string
+      ) => {
+        for (const pt of pts) {
+          const vx = apexX + pt.uMm * scale;
+          const vy = apexY + pt.vMm * scale;
+          ctx.fillStyle = wallStroke;
+          ctx.beginPath();
+          ctx.arc(vx, vy, vCellPx * 0.75, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = fillCol;
+          ctx.beginPath();
+          ctx.arc(vx, vy, vCellPx * 0.52, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+      drawPatientVesselPts(
+        patientSlice.portal_vein,
+        'rgba(225, 240, 232, 0.9)',
+        options.colorDoppler ? dopplerColor(0.55, 0.8) : '#05080d'
+      );
+      drawPatientVesselPts(
+        patientSlice.hepatic_vein,
+        'rgba(120, 155, 175, 0.55)',
+        options.colorDoppler ? dopplerColor(-0.65, 0.8) : '#05080d'
+      );
+      drawPatientVesselPts(
+        patientSlice.ivc,
+        'rgba(120, 155, 175, 0.55)',
+        options.colorDoppler ? dopplerColor(-0.45, 0.8) : '#05080d'
+      );
+    } else {
+      const vesselCuts: VesselPlaneIntersection[] = intersectVesselsWithPlane(
+        probePlane.origin,
+        probePlane.xAxis,
+        probePlane.yAxis,
+        probePlane.normal,
+        probePlane.sliceThicknessMm,
+        probePlane,
+        CollisionDetector.getVascularTree()
+      );
+      for (const vc of vesselCuts) {
+        const isPV = vc.type === 'portal_vein';
+        const wallColor = isPV ? 'rgba(228, 242, 235, 0.92)' : 'rgba(130, 165, 185, 0.55)';
+        const wallWidth = isPV ? 2.2 : 0.9;
+        ctx.save();
+        if (vc.kind === 'ribbon' && vc.u1 !== undefined && vc.v1 !== undefined && vc.u2 !== undefined && vc.v2 !== undefined) {
+          const x1 = apexX + vc.u1 * scale;
+          const y1 = apexY + vc.v1 * scale;
+          const x2 = apexX + vc.u2 * scale;
+          const y2 = apexY + vc.v2 * scale;
+          ctx.lineCap = 'round';
+          // Outer echogenic vessel wall
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.strokeStyle = wallColor;
+          ctx.lineWidth = vc.semiMinorMm * 2 * scale + wallWidth * 2;
+          ctx.stroke();
+          // Anechoic or Doppler blood lumen
+          ctx.beginPath();
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+          ctx.strokeStyle = options.colorDoppler ? dopplerColor(vc.dopplerCosine) : '#05080d';
+          ctx.lineWidth = Math.max(1.5, vc.semiMinorMm * 2 * scale);
+          ctx.stroke();
+        } else {
+          const cx = apexX + vc.centerU * scale;
+          const cy = apexY + vc.centerV * scale;
+          const rx = Math.max(1.5, vc.semiMajorMm * scale);
+          const ry = Math.max(1.5, vc.semiMinorMm * scale);
+          ctx.beginPath();
+          ctx.ellipse(cx, cy, rx, ry, vc.rotationRad, 0, Math.PI * 2);
+          ctx.fillStyle = options.colorDoppler ? dopplerColor(vc.dopplerCosine) : '#05080d';
+          ctx.fill();
+          ctx.strokeStyle = wallColor;
+          ctx.lineWidth = wallWidth;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    if (options.colorDoppler) {
+      // Subtle dashed Doppler interrogation ROI box
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(255, 220, 90, 0.72)';
+      ctx.lineWidth = 1.0;
+      ctx.strokeRect(
+        apexX - halfWidthPx * 0.78,
+        apexY + startRadius + (maxRadius - startRadius) * 0.08,
+        halfWidthPx * 1.56,
+        (maxRadius - startRadius) * 0.82
+      );
+      ctx.restore();
+    }
+
+    // 3. Draw tumor mask pixels (in patient mode) and sphere/margin slab intersection.
+    if (patientSlice?.tumor.length) {
+      const tPx = Math.max(2, patientSlice.stepMm * scale + 0.6);
+      ctx.fillStyle = 'rgba(12, 16, 15, 0.88)';
+      for (const pt of patientSlice.tumor) {
+        ctx.fillRect(apexX + pt.uMm * scale - tPx * 0.5, apexY + pt.vMm * scale - tPx * 0.5, tPx, tPx);
+      }
+    }
     const relTumor = new THREE.Vector3().subVectors(tumorPos, probePlane.origin);
     const normalOffset = relTumor.dot(probePlane.normal);
     const lateralOffset = relTumor.dot(probePlane.xAxis);
@@ -187,6 +395,57 @@ export class UltrasoundSim {
       enhanceGrad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
       ctx.fillStyle = enhanceGrad;
       ctx.fill();
+    }
+
+    // 3b. Active Ablation Hyperechoic Microbubble Gas Cloud & Dirty Shadow
+    if (options.isAblationActive && options.ablationEllipsoids?.length) {
+      for (let idx = 0; idx < options.ablationEllipsoids.length; idx++) {
+        const cut = intersectEllipsoidWithPlane(
+          options.ablationEllipsoids[idx],
+          probePlane.origin,
+          probePlane.xAxis,
+          probePlane.yAxis,
+          probePlane.normal,
+          probePlane.sliceThicknessMm
+        );
+        if (!cut.visible) continue;
+        const cx = apexX + cut.centerU * scale;
+        const cy = apexY + cut.centerV * scale;
+        const rx = Math.max(2, cut.semiMajorMm * scale);
+        const ry = Math.max(2, cut.semiMinorMm * scale);
+        const horizSpan = Math.max(
+          Math.abs(rx * Math.cos(cut.rotationRad)),
+          Math.abs(ry * Math.sin(cut.rotationRad))
+        );
+
+        // Posterior dirty acoustic shadow behind gas microbubbles
+        const shadowGrad = ctx.createLinearGradient(cx, cy, cx, apexY + maxRadius);
+        shadowGrad.addColorStop(0.0, 'rgba(4, 6, 8, 0.65)');
+        shadowGrad.addColorStop(1.0, 'rgba(2, 4, 8, 0.25)');
+        ctx.beginPath();
+        ctx.moveTo(cx - horizSpan * 0.88, cy);
+        ctx.lineTo(cx + horizSpan * 0.88, cy);
+        ctx.lineTo(cx + horizSpan * 1.15, apexY + maxRadius);
+        ctx.lineTo(cx - horizSpan * 1.15, apexY + maxRadius);
+        ctx.closePath();
+        ctx.fillStyle = shadowGrad;
+        ctx.fill();
+
+        // Hyperechoic steam/microbubble cloud + ablation margin contour
+        const gasGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(rx, ry));
+        gasGrad.addColorStop(0.0, 'rgba(245, 250, 240, 0.62)');
+        gasGrad.addColorStop(0.65, 'rgba(255, 195, 110, 0.34)');
+        gasGrad.addColorStop(1.0, 'rgba(255, 65, 90, 0.08)');
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, cut.rotationRad, 0, Math.PI * 2);
+        ctx.fillStyle = gasGrad;
+        ctx.fill();
+        ctx.setLineDash([4, 2]);
+        ctx.strokeStyle = idx === 0 ? 'rgba(255, 90, 120, 0.92)' : 'rgba(255, 175, 65, 0.9)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     // 4. Render Needle Reflection according to In-Plane Alignment Status
@@ -299,10 +558,27 @@ export class UltrasoundSim {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // 5b. Uncoupled lateral transducer acoustic dropout overlay & A-line reverberation
+    if (options.coupling && options.coupling.stationGapsMm.length > 1) {
+      const gaps = options.coupling.stationGapsMm;
+      const colW = (halfWidthPx * 2) / gaps.length;
+      for (let i = 0; i < gaps.length; i++) {
+        if (gaps[i] <= 3.5) continue;
+        const x0 = apexX - halfWidthPx + i * colW;
+        ctx.fillStyle = gaps[i] >= 13.5 ? 'rgba(2, 4, 8, 0.88)' : 'rgba(2, 4, 8, 0.58)';
+        ctx.fillRect(x0, apexY + startRadius, colW + 0.8, maxRadius - startRadius);
+        // Horizontal air-gap reverberation A-lines
+        ctx.fillStyle = 'rgba(170, 200, 215, 0.24)';
+        for (let r = 1; r <= 3; r++) {
+          ctx.fillRect(x0, apexY + startRadius + r * 11, colW + 0.5, 1);
+        }
+      }
+    }
+
     // Restore clip
     ctx.restore();
 
-    // 6. Image border and array face
+    // 6. Image border, array face, and Color Doppler BART scale bar
     ctx.beginPath();
     imageRect();
     ctx.strokeStyle = 'rgba(0, 210, 255, 0.4)';
@@ -310,6 +586,24 @@ export class UltrasoundSim {
     ctx.stroke();
     ctx.fillStyle = 'rgba(0, 210, 255, 0.8)';
     ctx.fillRect(apexX - halfWidthPx, apexY - 3, halfWidthPx * 2, 3);
+
+    if (options.colorDoppler) {
+      const barX = apexX - halfWidthPx - 12;
+      const barY = apexY + 24;
+      const barH = 72;
+      const bartGrad = ctx.createLinearGradient(barX, barY, barX, barY + barH);
+      bartGrad.addColorStop(0.0, '#ffaa00');
+      bartGrad.addColorStop(0.42, '#ff2a00');
+      bartGrad.addColorStop(0.50, '#0a0e16');
+      bartGrad.addColorStop(0.58, '#0055ff');
+      bartGrad.addColorStop(1.0, '#00e5ff');
+      ctx.fillStyle = bartGrad;
+      ctx.fillRect(barX, barY, 6, barH);
+      ctx.font = '7px "JetBrains Mono", monospace';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText('+18', barX - 4, barY - 3);
+      ctx.fillText('-18', barX - 4, barY + barH + 8);
+    }
 
     // Depth scale ticks along right edge
     ctx.fillStyle = 'rgba(150, 180, 200, 0.75)';

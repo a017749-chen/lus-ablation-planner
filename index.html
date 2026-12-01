@@ -208,7 +208,8 @@
             <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
             <span class="text-[10px] font-mono font-bold tracking-wider text-emerald-300">B-MODE ULTRASOUND SIMULATION (7.5 MHz)</span>
           </div>
-          <div class="flex items-center space-x-1 text-[9px] font-mono text-slate-400">
+          <div class="flex items-center space-x-1.5 text-[9px] font-mono text-slate-400">
+            <button id="btn-us-doppler" type="button" class="px-1.5 py-0.5 rounded border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 transition-colors" title="切換 Color Doppler 血流模擬">CFI 血流</button>
             <span>THICKNESS: 1.5mm</span>
           </div>
         </div>
@@ -303,6 +304,7 @@
                 <option value="subcostal">右肋下套管 (Right subcostal)</option>
                 <option value="subxiphoid">劍突下套管 (Subxiphoid)</option>
                 <option value="itt">肋間經胸套管 (ITT)</option>
+                <option value="custom-trocar">規劃之輔助套管 (Custom 5mm Trocar)</option>
               </select>
             </label>
             <div class="text-[9px] text-slate-400">ITT 狀態：<span id="itt-status-pill" class="px-1 bg-amber-950 text-amber-300 rounded">待命</span></div>
@@ -339,13 +341,15 @@
                 <option value="off">不設定（可旋轉畫面）</option>
                 <option value="probe">探頭套管位置</option>
                 <option value="needle">徒手進針點</option>
+                <option value="trocar-needle">輔助進針套管位置 (5mm Trocar)</option>
               </select>
             </label>
             <label class="space-y-1">
               <span class="block text-slate-300 font-bold">進針方式</span>
               <select id="planner-needle-mode" class="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                <option value="guided">經探頭導引孔</option>
-                <option value="freehand">徒手平面內</option>
+                <option value="guided">經探頭導引孔（經皮）</option>
+                <option value="freehand">徒手平面內（經皮）</option>
+                <option value="lap-trocar">經腹腔鏡套管平面內（雙通道）</option>
               </select>
             </label>
             <label class="space-y-1">
@@ -434,6 +438,18 @@
               <span id="val-probe-flexlr" class="font-bold text-emerald-400">0°</span>
             </div>
             <input type="range" id="input-probe-flexlr" min="-90" max="90" step="1" value="0" class="w-full">
+          </div>
+
+          <!-- Acoustic Coupling Live Telemetry -->
+          <div id="probe-coupling-card" class="p-2 rounded bg-slate-950/80 border border-slate-800 text-[10px] space-y-1">
+            <div class="flex justify-between items-center">
+              <span class="text-slate-400">探頭聲學貼合度 (Coupling):</span>
+              <span id="probe-coupling-badge" class="font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300">良好</span>
+            </div>
+            <div class="flex justify-between text-[9px] text-slate-400">
+              <span>最大間隙: <span id="probe-coupling-gap" class="text-slate-200 font-mono">0.6 mm</span></span>
+              <span>有效接觸寬度: <span id="probe-coupling-pct" class="text-slate-200 font-mono">100%</span></span>
+            </div>
           </div>
         </div>
 
@@ -541,7 +557,22 @@
             <input type="range" id="input-ablation-dia" min="20" max="55" step="1" value="35" class="w-full">
           </div>
 
-          <!-- Thermal Margin Assessment Box -->
+          <!-- Pull-back Two-Stage Ablation -->
+          <div class="p-2 rounded bg-slate-950/70 border border-slate-800 space-y-1.5">
+            <label class="flex items-center justify-between cursor-pointer text-[11px] text-slate-300">
+              <span>退針分段燒灼 (Pull-back 雙區疊加)</span>
+              <input type="checkbox" id="toggle-ablation-pullback" class="rounded border-slate-700 bg-slate-950 text-amber-500 focus:ring-0">
+            </label>
+            <div class="space-y-0.5">
+              <div class="flex justify-between text-[10px] text-slate-400">
+                <span>退針回拉距離 (Pull-back Offset):</span>
+                <span id="val-ablation-pullback" class="font-bold text-amber-300">12 mm</span>
+              </div>
+              <input type="range" id="input-ablation-pullback" min="5" max="25" step="1" value="12" class="w-full">
+            </div>
+          </div>
+
+          <!-- Thermal Margin & Safety Assessment Box -->
           <div class="p-2.5 rounded bg-black/40 border border-slate-800 space-y-1 text-[10px]">
             <div class="flex justify-between">
               <span class="text-slate-400">模擬橢球短軸半徑:</span>
@@ -551,7 +582,19 @@
               <span class="text-slate-400">目標體積幾何重疊估計:</span>
               <span id="ablation-coverage-stat" class="text-amber-400 font-bold">尚未估算</span>
             </div>
-            <p class="text-[9px] text-slate-400">幾何重疊不代表熱劑量、腫瘤控制或血管安全；血管提示只計算針身外表面間距，不評估消融區。</p>
+            <div class="flex justify-between">
+              <span class="text-slate-400">殘餘未覆蓋方位:</span>
+              <span id="ablation-uncovered-hint" class="text-slate-300 font-mono">—</span>
+            </div>
+            <div class="flex justify-between">
+              <span class="text-slate-400">血管熱沉風險 (Heat-Sink):</span>
+              <span id="ablation-heatsink-stat" class="text-slate-300 font-bold">—</span>
+            </div>
+            <div class="flex justify-between">
+              <span class="text-slate-400">肝包膜外溢評估 (Capsule):</span>
+              <span id="ablation-capsule-stat" class="text-slate-300 font-bold">—</span>
+            </div>
+            <p class="text-[9px] text-slate-400 pt-1">幾何重疊與熱沉距離皆屬示意幾何估算，不代表熱劑量、腫瘤控制或臨床血管安全。</p>
           </div>
         </div>
 

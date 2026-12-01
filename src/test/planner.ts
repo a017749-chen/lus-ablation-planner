@@ -15,6 +15,7 @@ import {
   checkNeedlePath,
   evaluateFreehandEntry,
   evaluateProbePort,
+  evaluateTrocarNeedlePort,
   findAcousticWindows,
   FREEHAND_LIMITS,
   IN_PLANE_TOLERANCE_DEG,
@@ -23,7 +24,9 @@ import {
   segmentDistance,
   evaluateFreehandPlan,
   solveFreehandNeedle,
-  solveGuidedNeedle
+  solveGuidedNeedle,
+  solveLaparoscopicTrocarPorts,
+  TROCAR_MIN_SEPARATION_MM
 } from '../math/portPlanner';
 import {
   forwardProbe,
@@ -296,6 +299,43 @@ test('the plan lists candidates and poses nothing by itself', () => {
   assert(!('shortest' in plan), 'no automatic pick');
   for (let i = 1; i < plan.entries.length; i++) {
     assert(plan.entries[i - 1].needle.lengthMm <= plan.entries[i].needle.lengthMm, 'sorted by needle length');
+  }
+});
+
+// --- laparoscopic trocar-guided needle planning --------------------------------------
+
+test('laparoscopic trocar needle port rejects same-port and clashing ports < 40mm', () => {
+  const same = evaluateTrocarNeedlePort(SUBCOSTAL.pivotPosition, SUBCOSTAL.pivotPosition, S5);
+  assert(!same.feasible && same.reasons.includes('same-trocar-port'), 'same trocar port rejected');
+
+  const closePoint = getAnteriorSkinSurfacePoint(SUBCOSTAL.pivotPosition.x + 18, SUBCOSTAL.pivotPosition.y + 10)!;
+  const close = evaluateTrocarNeedlePort(SUBCOSTAL.pivotPosition, closePoint, S5);
+  assert(close.portSeparationMm < TROCAR_MIN_SEPARATION_MM, 'test point is within clashing threshold');
+  assert(!close.feasible && close.reasons.includes('trocar-ports-too-close'), 'clashing trocar rejected');
+});
+
+test('laparoscopic trocar planner finds coplanar standard and custom 5mm trocars clear of probe & camera', () => {
+  const presets = (['subxiphoid', 'subcostal', 'itt'] as const).map(id => ({
+    id,
+    name: TROCAR_PRESETS[id].name,
+    pivot: TROCAR_PRESETS[id].pivotPosition
+  }));
+  const plan = solveLaparoscopicTrocarPorts(
+    SUBCOSTAL.pivotPosition,
+    S5,
+    presets,
+    TROCAR_PRESETS.umbilical.pivotPosition,
+    24
+  );
+  assert(plan.feasible, 'S5 has feasible laparoscopic trocar solutions');
+  assert(plan.presetResults.length === 3, 'all 3 working trocars evaluated');
+  assert(plan.customEntries.length > 0, 'custom 5mm trocar positions found');
+  for (const cand of [...plan.presetResults.filter(r => r.feasible), ...plan.customEntries]) {
+    assert(cand.portSeparationMm >= TROCAR_MIN_SEPARATION_MM, 'clears LUS probe trocar');
+    assert(cand.pivot.distanceTo(TROCAR_PRESETS.umbilical.pivotPosition) >= 35, 'clears umbilical scope');
+    const pose = cand.entry!.probe.pose;
+    near(toImage(pose, cand.pivot).w, 0, 1e-6, 'trocar pivot lies in US plane');
+    near(toImage(pose, S5).w, 0, 1e-6, 'target lies in US plane');
   }
 });
 
