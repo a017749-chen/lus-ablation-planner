@@ -1294,8 +1294,8 @@ class SurgicalPlannerApp {
       LUS_PROBE.image.widthMm,
       (p) => isInsideLiver(p, 0),
       (p) => liverNormal(p),
-      3.5,
-      42.0
+      LUS_PROBE.coupling?.maxArrayEndGapMm ?? 3.5,
+      LUS_PROBE.coupling?.maxNormalDivergenceDeg ?? 42.0
     );
 
     // 7. Update Surgical HUD Telemetry
@@ -1462,10 +1462,12 @@ class SurgicalPlannerApp {
     // 4. Transducer Array Acoustic Coupling Telemetry
     const coupBadge = document.getElementById('probe-coupling-badge');
     const coupGap = document.getElementById('probe-coupling-gap');
+    const coupDiv = document.getElementById('probe-coupling-div');
     const coupPct = document.getElementById('probe-coupling-pct');
     if (this.latestCoupling && coupBadge && coupGap && coupPct) {
       const c = this.latestCoupling;
       coupGap.textContent = c.maxGapMm >= 13.5 ? '>14 mm' : `${c.maxGapMm.toFixed(1)} mm`;
+      if (coupDiv) coupDiv.textContent = `${c.maxDivergenceDeg.toFixed(0)}°`;
       coupPct.textContent = `${Math.round(c.coupledFraction * 100)}%`;
       if (c.isOverhang && c.coupledFraction < 0.7) {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-rose-950 text-rose-300';
@@ -1473,6 +1475,9 @@ class SurgicalPlannerApp {
       } else if (!c.hasCoupling) {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-amber-950 text-amber-300';
         coupBadge.textContent = '貼合不良（曲率過大）';
+      } else if (c.maxGapMm > 2.0 || c.maxDivergenceDeg > 28) {
+        coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-yellow-950 text-yellow-300';
+        coupBadge.textContent = '尚可（建議注水加強）';
       } else {
         coupBadge.className = 'font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300';
         coupBadge.textContent = '良好（緊密接觸）';
@@ -1532,6 +1537,15 @@ class SurgicalPlannerApp {
       } else {
         this.anatomy.liverGroup.visible = checked;
       }
+    });
+    document.getElementById('layer-couinaud')?.addEventListener('change', (e) => {
+      this.anatomy.setCouinaudVisible((e.target as HTMLInputElement).checked);
+    });
+    document.getElementById('layer-landmarks')?.addEventListener('change', (e) => {
+      const isChecked = (e.target as HTMLInputElement).checked;
+      this.anatomy.couinaud.gallbladder.visible = isChecked;
+      this.anatomy.couinaud.falciformLigament.visible = isChecked;
+      this.anatomy.landmarks.visible = isChecked;
     });
     document.getElementById('layer-vessels')?.addEventListener('change', (e) => {
       this.anatomy.vesselsGroup.visible = (e.target as HTMLInputElement).checked;

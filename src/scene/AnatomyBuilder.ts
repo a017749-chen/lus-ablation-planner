@@ -6,6 +6,7 @@ import { COSTAL_MARGIN, costalMarginPoint } from '../math/anatomyShapes';
 import { buildIllustrativeLobes } from './LiverLobeBuilder';
 import { PatientAnatomyContext } from '../math/patientAnatomy';
 import { AnatomyContext } from '../math/anatomyContext';
+import { CouinaudBuilder, CouinaudVisualElements } from './CouinaudSegments';
 
 export interface AnatomyMeshes {
   group: THREE.Group;
@@ -21,11 +22,13 @@ export interface AnatomyMeshes {
   marginMesh: THREE.Mesh;
   vesselsGroup: THREE.Group;
   vesselMeshes: Map<string, THREE.Mesh>;
+  couinaud: CouinaudVisualElements;
   updateTumor(position: THREE.Vector3, diameter: number, margin: number): void;
   setVesselAlert(isAlert: boolean): void;
   setSkinOpacity(opacity: number): void;
   updatePercutaneousIncision(position: THREE.Vector3): void;
   syncPatientAnatomy(context: AnatomyContext | null): void;
+  setCouinaudVisible(visible: boolean): void;
 }
 
 export class AnatomyBuilder {
@@ -292,6 +295,20 @@ export class AnatomyBuilder {
 
     addPatientSideLabel('R', -128);
     addPatientSideLabel('L', 128);
+
+    // Gallbladder landmark label
+    const gbLabel = new THREE.Group();
+    gbLabel.name = 'GallbladderLabel';
+    gbLabel.userData.isPatientSideBillboard = true;
+    gbLabel.position.set(-12, -43, 23);
+    const gbBadge = new THREE.Mesh(
+      new THREE.CircleGeometry(6, 20),
+      new THREE.MeshBasicMaterial({ color: 0x43a047, transparent: true, opacity: 0.35, depthTest: false })
+    );
+    gbBadge.renderOrder = 10;
+    gbLabel.add(gbBadge);
+    landmarks.add(gbLabel);
+
     group.add(landmarks);
 
     // 4. Illustrative hepatic lobes; these are not Couinaud segment masks.
@@ -316,6 +333,10 @@ export class AnatomyBuilder {
     liverGroup.add(domeCover);
 
     group.add(liverGroup);
+
+    // 4b. Couinaud Segments (I~VIII), Gallbladder & Falciform Ligament
+    const couinaud = CouinaudBuilder.build();
+    group.add(couinaud.group);
 
     // 5. Target Tumor & Safety Margin
     const tumorGeom = new THREE.SphereGeometry(10, 32, 24); // 20mm default diameter
@@ -487,6 +508,7 @@ export class AnatomyBuilder {
       if (!context) {
         patientAnatomyGroup.visible = false;
         liverGroup.visible = true;
+        couinaud.group.visible = true;
         vesselsGroup.visible = true;
         intercostalRibs.visible = true;
         costalMarginLine.visible = true;
@@ -509,6 +531,7 @@ export class AnatomyBuilder {
 
       patientAnatomyGroup.visible = true;
       liverGroup.visible = false;
+      couinaud.group.visible = false;
       vesselsGroup.visible = false;
       abdominalDome.visible = false;
       intercostalRibs.visible = false;
@@ -583,11 +606,13 @@ export class AnatomyBuilder {
       marginMesh,
       vesselsGroup,
       vesselMeshes,
+      couinaud,
       updateTumor,
       setVesselAlert,
       setSkinOpacity,
       updatePercutaneousIncision,
-      syncPatientAnatomy
+      syncPatientAnatomy,
+      setCouinaudVisible: (visible: boolean) => couinaud.setVisible(visible)
     };
   }
 }
